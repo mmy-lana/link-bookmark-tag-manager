@@ -66,6 +66,15 @@ const RETRY_MAX_DELAY_MS = 5 * 60_000;
 /** Background flush cadence while mutations are pending. */
 const AUTO_FLUSH_INTERVAL_MS = 30_000;
 
+/** Rows requested per delta-pull round trip (DATA-02). */
+export const PAGE_SIZE = 500;
+
+/**
+ * Upper bound on pages fetched per table per pull (500 x 100 = 50,000 rows).
+ * Guards against an endless loop if a backend keeps returning full pages.
+ */
+const MAX_DELTA_PAGES = 100;
+
 /** `localStorage` key holding the watermark of the last successful delta pull. */
 const LAST_SYNC_STORAGE_KEY = 'app_last_sync_timestamp';
 
@@ -440,6 +449,83 @@ async function mergeRemoteRow(
   await putRemoteRow(table, remote, pulledAt);
 }
 
+/**
+ * One page-set of a delta pull.
+ *
+ * `watermark` is the newest watermark value actually merged, or `null` when the
+ * table contributed no rows to this delta.
+ */
+type DeltaPage<T> =
+  | { ok: true; rows: T[]; watermark: string | null }
+  | { ok: false; message: string };
+
+/** Reads the watermark column of a remote row, when it holds a usable value. */
+function readWatermark(row: unknown, column: string): string | null {
+  const value = (row as Record<string, unknown> | null)?.[column];
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/** The narrowest of the per-table watermarks, falling back to the pull start. */
+function earliestWatermark(values: readonly string[], fallback: string): string {
+  let earliest = fallback;
+
+  for (const value of values) {
+    // ISO-8601 UTC strings compare chronologically, so string order is time order.
+    if (value < earliest) earliest = value;
+  }
+
+  return earliest;
+}
+
+/**
+ * Reads every remote row of one table changed since `lastSync`, in `PAGE_SIZE`
+ * chunks (DATA-02).
+ *
+ * A single unbounded `.gt()` select is capped by PostgREST's own row limit (1000
+ * rows by default), so an account with more modified records than that limit
+ * silently loses the rest of its delta and never converges. Paging with
+ * `.range()` over a deterministic `.order()` on the watermark column makes the
+ * pull total: without a stable order, consecutive windows could repeat or skip
+ * rows, so the ordering is part of the correctness contract, not an
+ * optimization. The loop stops only when a page shorter than `PAGE_SIZE` proves
+ * the table is exhausted for this delta, or when the page guard is reached — in
+ * which case the returned watermark lets the next pull resume where this one
+ * stopped instead of skipping the tail.
+ */
+async function fetchChangedRows<T>(
+  table: SyncTableName,
+  watermarkColumn: 'updated_at' | 'created_at',
+  lastSync: string
+): Promise<DeltaPage<T>> {
+  const rows: T[] = [];
+  let offset = 0;
+  let watermark: string | null = null;
+
+  for (let page = 0; page < MAX_DELTA_PAGES; page += 1) {
+    const { data, error } = await supabase
+      .from(table)
+      .select('*')
+      .gt(watermarkColumn, lastSync)
+      .order(watermarkColumn, { ascending: true })
+      .range(offset, offset + PAGE_SIZE - 1);
+
+    if (error) return { ok: false, message: error.message };
+
+    const batch = (data ?? []) as T[];
+    for (const row of batch) rows.push(row);
+
+    // Rows arrive ordered ascending, so the last one is the page's ceiling.
+    const pageCeiling = readWatermark(batch[batch.length - 1], watermarkColumn);
+    if (pageCeiling !== null) watermark = pageCeiling;
+
+    if (batch.length < PAGE_SIZE) break;
+
+    offset += PAGE_SIZE;
+  }
+
+  return { ok: true, rows, watermark };
+}
+
 /** Pulls remote changes since the stored watermark. Never throws. */
 async function pullRemoteChangesInternal(): Promise<void> {
   if (!navigator.onLine) return;
@@ -453,58 +539,69 @@ async function pullRemoteChangesInternal(): Promise<void> {
   const lastSync = readLastSyncTimestamp() ?? EPOCH_TIMESTAMP;
   const clientTimestamp = new Date().toISOString();
 
-  try {
-    const bookmarksResult = await supabase
-      .from('bookmarks')
-      .select('*')
-      .gt('updated_at', lastSync);
+  /**
+   * Per-table watermarks merged by this pull. The stored watermark is the
+   * narrowest of them, never simply "now": if a table needs more pages than the
+   * guard allows, the remainder is re-read by the next pull (merging is
+   * idempotent) instead of being skipped as already-synced. It also removes any
+   * dependency on the client clock agreeing with the server clock.
+   */
+  const watermarks: string[] = [];
 
-    if (bookmarksResult.error) {
-      syncError.value = bookmarksResult.error.message;
+  try {
+    const bookmarksPage = await fetchChangedRows<Bookmark>('bookmarks', 'updated_at', lastSync);
+
+    if (!bookmarksPage.ok) {
+      syncError.value = sanitizeRemoteError(bookmarksPage.message);
       return;
     }
 
-    for (const remote of (bookmarksResult.data ?? []) as Bookmark[]) {
+    for (const remote of bookmarksPage.rows) {
       await mergeRemoteRow('bookmarks', remote, clientTimestamp);
     }
+    watermarks.push(bookmarksPage.watermark ?? clientTimestamp);
 
-    const tagsResult = await supabase.from('tags').select('*').gt('updated_at', lastSync);
+    const tagsPage = await fetchChangedRows<Tag>('tags', 'updated_at', lastSync);
 
-    if (tagsResult.error) {
-      syncError.value = tagsResult.error.message;
+    if (!tagsPage.ok) {
+      syncError.value = sanitizeRemoteError(tagsPage.message);
       return;
     }
 
-    for (const remote of (tagsResult.data ?? []) as Tag[]) {
+    for (const remote of tagsPage.rows) {
       await mergeRemoteRow('tags', remote, clientTimestamp);
     }
+    watermarks.push(tagsPage.watermark ?? clientTimestamp);
 
-    const collectionsResult = await supabase
-      .from('collections')
-      .select('*')
-      .gt('updated_at', lastSync);
+    const collectionsPage = await fetchChangedRows<Collection>(
+      'collections',
+      'updated_at',
+      lastSync
+    );
 
-    if (collectionsResult.error) {
-      syncError.value = collectionsResult.error.message;
+    if (!collectionsPage.ok) {
+      syncError.value = sanitizeRemoteError(collectionsPage.message);
       return;
     }
 
-    for (const remote of (collectionsResult.data ?? []) as Collection[]) {
+    for (const remote of collectionsPage.rows) {
       await mergeRemoteRow('collections', remote, clientTimestamp);
     }
+    watermarks.push(collectionsPage.watermark ?? clientTimestamp);
 
     // Junction rows are immutable, so `created_at` is the watermark column.
-    const pivotsResult = await supabase
-      .from('bookmark_tags')
-      .select('*')
-      .gt('created_at', lastSync);
+    const pivotsPage = await fetchChangedRows<BookmarkTagPivot>(
+      'bookmark_tags',
+      'created_at',
+      lastSync
+    );
 
-    if (pivotsResult.error) {
-      syncError.value = pivotsResult.error.message;
+    if (!pivotsPage.ok) {
+      syncError.value = sanitizeRemoteError(pivotsPage.message);
       return;
     }
 
-    for (const remote of (pivotsResult.data ?? []) as BookmarkTagPivot[]) {
+    for (const remote of pivotsPage.rows) {
       const localPivot = await db.bookmark_tags.get([remote.bookmark_id, remote.tag_id]);
       if (localPivot && localPivot.sync_status !== 'synced') continue;
       await db.bookmark_tags.put({
@@ -513,9 +610,11 @@ async function pullRemoteChangesInternal(): Promise<void> {
         last_synced_at: clientTimestamp
       });
     }
+    watermarks.push(pivotsPage.watermark ?? clientTimestamp);
 
-    writeLastSyncTimestamp(clientTimestamp);
-    lastSyncedAt.value = clientTimestamp;
+    const nextWatermark = earliestWatermark(watermarks, clientTimestamp);
+    writeLastSyncTimestamp(nextWatermark);
+    lastSyncedAt.value = nextWatermark;
     syncError.value = null;
   } catch (error: unknown) {
     syncError.value = toErrorMessage(error, 'Delta sync failed');

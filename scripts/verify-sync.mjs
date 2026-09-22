@@ -95,14 +95,57 @@ function buildQuery(table) {
     },
     select: () => {
       requests.push({ table, op: 'select' });
-      return {
+      const query = { from: 0, to: null };
+
+      /**
+       * The engine chains `.gt().orderBy().range()` and awaits the result, so
+       * the builder is a thenable that resolves the requested page: ordering is
+       * a no-op over an in-memory array, while `range` genuinely slices it, which
+       * is what makes the pagination assertions meaningful.
+       */
+      const builder = {
         gt: (column, value) => {
           requests.push({ table, op: 'select:gt', column, value });
-          return forcedError
-            ? Promise.resolve({ data: null, error: { message: forcedError } })
-            : Promise.resolve({ data: remoteRows[table] ?? [], error: null });
+          return builder;
+        },
+        order: (column, options) => {
+          requests.push({ table, op: 'select:order', column, options });
+          query.orderColumn = column;
+          query.ascending = options?.ascending !== false;
+          return builder;
+        },
+        range: (from, to) => {
+          requests.push({ table, op: 'select:range', from, to });
+          query.from = from;
+          query.to = to;
+          return builder;
+        },
+        then: (resolve) => {
+          if (forcedError) {
+            resolve({ data: null, error: { message: forcedError } });
+            return;
+          }
+
+          const rows = [...(remoteRows[table] ?? [])];
+
+          // PostgREST orders server-side; the mock must too, or a paged pull
+          // could not be proven to walk the delta in a stable order.
+          if (query.orderColumn) {
+            const direction = query.ascending ? 1 : -1;
+            rows.sort((left, right) => {
+              const a = String(left[query.orderColumn] ?? '');
+              const b = String(right[query.orderColumn] ?? '');
+              if (a === b) return 0;
+              return (a < b ? -1 : 1) * direction;
+            });
+          }
+
+          const end = query.to === null ? rows.length : query.to + 1;
+          resolve({ data: rows.slice(query.from, end), error: null });
         }
       };
+
+      return builder;
     }
   };
 }
