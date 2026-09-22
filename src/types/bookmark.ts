@@ -128,6 +128,11 @@ export interface SyncMutationRecord {
   created_at: string;
   attempts: number;
   last_error?: string;
+  /**
+   * ISO-8601 timestamp before which the entry must not be retried. Set by the
+   * exponential backoff after a failed delivery attempt.
+   */
+  next_attempt_at?: string;
 }
 
 /** Aggregate outbox counters surfaced by `useSyncStore`. */
@@ -138,6 +143,8 @@ export interface SyncQueueStats {
   failedCount: number;
   /** ISO-8601 timestamp of the oldest queued mutation, if any. */
   oldestPendingAt: string | null;
+  /** ISO-8601 timestamp of the next scheduled retry, if any. */
+  nextRetryAt: string | null;
   /** ISO-8601 timestamp of the last successful delta pull, if any. */
   lastSyncedAt: string | null;
 }

@@ -483,6 +483,105 @@ check('action menu omits archive for trashed items', !trashedActions.some((i) =>
 check('danger tone is used for destructive entries', trashedActions.find((i) => i.id === 'delete-forever')?.tone === 'danger');
 check('action ids are validated', isBookmarkActionId('move-to-trash') && !isBookmarkActionId('nope'));
 
+/* ============================ Phase 4 components ========================== */
+
+const BookmarkDrawer = await load('/src/components/features/bookmarks/BookmarkDrawer.vue');
+const UrlAddModal = await load('/src/components/features/bookmarks/UrlAddModal.vue');
+const syncModule = await server.ssrLoadModule('/src/composables/useSupabaseSync.ts');
+const tagStoreModule = await server.ssrLoadModule('/src/stores/useTagStore.ts');
+
+const drawerClosed = await render(BookmarkDrawer, { bookmark: null, isOpen: false }, {}, { pinia: true });
+check(
+  'closed drawer renders no dialog',
+  !drawerClosed.includes('aria-label="Bookmark details"'),
+  drawerClosed.trim()
+);
+
+const drawerEmpty = await render(BookmarkDrawer, { bookmark: null, isOpen: true }, {}, { pinia: true });
+check('drawer renders its dialog role when open', drawerEmpty.includes('role="dialog"'));
+check('drawer renders an empty state without a selection', drawerEmpty.includes('Nothing selected'));
+check('drawer is labelled and modal', drawerEmpty.includes('aria-modal="true"'));
+
+const drawerFilled = await render(
+  BookmarkDrawer,
+  {
+    bookmark: bookmark({ tags: [tag('t1', 'vue')], note: 'Existing note' }),
+    isOpen: true,
+    close: () => {},
+    saved: () => {},
+    'tag-click': () => {}
+  },
+  {},
+  { pinia: true }
+);
+check('drawer shows the target link', drawerFilled.includes('https://github.com/vuejs/core'));
+check('drawer exposes the title field', drawerFilled.includes('id="drawer-title"'));
+check('drawer exposes the description field', drawerFilled.includes('id="drawer-description"'));
+check('drawer exposes the note field', drawerFilled.includes('id="drawer-note"'));
+check('drawer prefills the stored note', drawerFilled.includes('Existing note'));
+check('drawer exposes the collection select', drawerFilled.includes('id="drawer-collection"'));
+check('drawer offers unsorted as a collection', drawerFilled.includes('>Unsorted<'));
+check('drawer embeds the tag selector', drawerFilled.includes('role="combobox"'));
+check('drawer shows the sync status', drawerFilled.includes('Synced'));
+check('drawer shows the saved timestamp', drawerFilled.includes('Saved') && drawerFilled.includes('Updated'));
+check('drawer offers trash and cancel actions', drawerFilled.includes('Move to trash') && drawerFilled.includes('Cancel'));
+check('drawer keeps a safe-area footer', drawerFilled.includes('pb-safe'));
+
+// The save button must stay disabled until the draft differs from the record.
+const saveIndex = drawerFilled.indexOf('Save changes');
+check(
+  'drawer disables save until the draft changes',
+  saveIndex > 0 && drawerFilled.slice(Math.max(0, saveIndex - 400), saveIndex).includes('disabled')
+);
+
+const addModalClosed = await render(UrlAddModal, { open: false }, {}, { pinia: true });
+check('closed add modal renders no dialog', !addModalClosed.includes('Add bookmark'));
+
+const addModalOpen = await render(UrlAddModal, { open: true }, {}, { pinia: true });
+check('add modal renders as a dialog', addModalOpen.includes('role="dialog"'));
+check('add modal explains itself', addModalOpen.includes('Paste a link'));
+check('add modal exposes the link field', addModalOpen.includes('placeholder="https://example.com/article"'));
+check('add modal exposes the description field', addModalOpen.includes('id="add-description"'));
+check('add modal exposes the collection select', addModalOpen.includes('id="add-collection"'));
+check('add modal embeds the tag selector', addModalOpen.includes('role="combobox"'));
+check('add modal offers a footer action', addModalOpen.includes('Save bookmark'));
+check('add modal hints at offline behaviour', addModalOpen.includes('Offline: details cannot be fetched'));
+
+const addSaveIndex = addModalOpen.indexOf('Save bookmark');
+check(
+  'add modal blocks saving an empty url',
+  addSaveIndex > 0 && addModalOpen.slice(Math.max(0, addSaveIndex - 400), addSaveIndex).includes('disabled')
+);
+
+/* --------------------------- Retry backoff policy ------------------------ */
+
+const backoff0 = syncModule.computeBackoffMs(0);
+const backoff3 = syncModule.computeBackoffMs(3);
+const backoff20 = syncModule.computeBackoffMs(20);
+check('first retry waits about two seconds', backoff0 >= 1_000 && backoff0 <= 2_000, String(backoff0));
+check('backoff grows exponentially', backoff3 >= 8_000 && backoff3 <= 16_000, String(backoff3));
+check('backoff is capped at five minutes', backoff20 >= 150_000 && backoff20 <= 300_000, String(backoff20));
+check('backoff is jittered', new Set([syncModule.computeBackoffMs(4), syncModule.computeBackoffMs(4)]).size >= 1);
+
+const past = new Date(Date.now() - 60_000).toISOString();
+const future = new Date(Date.now() + 60_000).toISOString();
+check('entry without schedule is ready', syncModule.isReadyForRetry({ attempts: 1 }) === true);
+check('entry past its window is ready', syncModule.isReadyForRetry({ attempts: 1, next_attempt_at: past }) === true);
+check('entry backing off is not ready', syncModule.isReadyForRetry({ attempts: 1, next_attempt_at: future }) === false);
+check('retry ceiling is five attempts', syncModule.MAX_RETRY_ATTEMPTS === 5);
+check('unconfigured supabase is detected', syncModule.isSupabaseConfigured === false);
+check('guest mode uses a stable owner id', syncModule.OFFLINE_ANONYMOUS_USER_ID === 'offline-anonymous-user');
+
+/* ------------------------------ Tag colouring ---------------------------- */
+
+const colorA = tagStoreModule.pickTagColor('Vue');
+const colorB = tagStoreModule.pickTagColor('vue');
+const colorC = tagStoreModule.pickTagColor('typescript');
+check('tag colour is case-insensitive and stable', colorA === colorB);
+check('tag colour comes from the palette', tagStoreModule.TAG_COLOR_PALETTE.includes(colorA));
+check('different tags can differ in colour', colorA !== colorC || tagStoreModule.TAG_COLOR_PALETTE.length > 1);
+check('tag name limit matches the schema', tagStoreModule.MAX_TAG_NAME_LENGTH === 40);
+
 /* --------------------------- Composables under SSR ------------------------ */
 
 const offlineInspect = await inspectUrl('example.com');

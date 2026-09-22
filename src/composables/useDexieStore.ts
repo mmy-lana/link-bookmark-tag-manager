@@ -52,6 +52,12 @@ export class BookmarkDatabase extends Dexie {
       bookmark_tags: '[bookmark_id+tag_id], bookmark_id, tag_id, user_id, sync_status',
       sync_queue: 'id, table_name, record_id, action, created_at, attempts'
     });
+
+    // v2 adds exponential-retry scheduling to the outbox. Only the changed table
+    // is restated; the other stores keep their v1 schema.
+    this.version(2).stores({
+      sync_queue: 'id, table_name, record_id, action, created_at, attempts, next_attempt_at'
+    });
   }
 }
 

@@ -1,0 +1,433 @@
+/**
+ * Store + persistence verification — `pnpm run verify:stores`.
+ *
+ * Boots the real Dexie schema and the real Pinia stores against a spec-compliant
+ * in-memory IndexedDB (`fake-indexeddb`), then drives them through the flows the
+ * UI performs: capture, tag, favorite, archive, trash, restore, permanent delete,
+ * batch operations, collections and the search scopes.
+ *
+ * Two invariants are asserted throughout:
+ *  1. every local mutation is reflected in Dexie *and* queued in the outbox with
+ *     the correct action, table and payload;
+ *  2. nothing local-only ever leaks into a payload destined for Postgres.
+ *
+ * The suite never touches the network: with no Supabase credentials configured,
+ * the sync engine stays in local-only mode and never flushes the outbox.
+ */
+import { createServer } from 'vite';
+import { createPinia, setActivePinia } from 'pinia';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+
+// Must be installed before Dexie is imported anywhere.
+globalThis.indexedDB = new IDBFactory();
+globalThis.IDBKeyRange = IDBKeyRange;
+
+const server = await createServer({
+  server: { middlewareMode: true },
+  appType: 'custom',
+  logLevel: 'error'
+});
+
+let passed = 0;
+const failures = [];
+
+function check(label, condition, detail = '') {
+  if (condition) passed += 1;
+  else failures.push(`${label}${detail ? ` → ${detail}` : ''}`);
+}
+
+function eq(label, actual, expected) {
+  check(label, JSON.stringify(actual) === JSON.stringify(expected), `got ${JSON.stringify(actual)}`);
+}
+
+setActivePinia(createPinia());
+
+const { db } = await server.ssrLoadModule('/src/composables/useDexieStore.ts');
+const { useBookmarkStore } = await server.ssrLoadModule('/src/stores/useBookmarkStore.ts');
+const { useTagStore, InvalidTagNameError } = await server.ssrLoadModule('/src/stores/useTagStore.ts');
+const { prepareRemotePayload } = await server.ssrLoadModule('/src/composables/useSupabaseSync.ts');
+
+const bookmarks = useBookmarkStore();
+const tags = useTagStore();
+
+/** Collects outbox entries for one record. */
+async function outboxFor(recordId) {
+  return db.sync_queue.where('record_id').equals(recordId).toArray();
+}
+
+async function outboxActions() {
+  const items = await db.sync_queue.toArray();
+  return items.map((item) => `${item.table_name}:${item.action}`).sort();
+}
+
+async function pivotIdsFor(bookmarkId) {
+  const pivots = await db.bookmark_tags.where('bookmark_id').equals(bookmarkId).toArray();
+  return pivots.map((pivot) => pivot.tag_id).sort();
+}
+
+/* ------------------------------ Schema shape ------------------------------ */
+
+const queueSchema = db.sync_queue.schema.indexes.map((index) => index.name);
+check(
+  'outbox primary key is the mutation id',
+  db.sync_queue.schema.primKey.name === 'id' || String(db.sync_queue.schema.primKey.keyPath) === 'id'
+);
+check('outbox indexes attempts for retry queries', queueSchema.includes('attempts'));
+check('v2 migration added the backoff index', queueSchema.includes('next_attempt_at'));
+
+await db.open();
+check('database opens with the declared schema', db.isOpen());
+
+/* ------------------------------ Empty library ---------------------------- */
+
+await bookmarks.loadAll();
+eq('empty library loads', bookmarks.bookmarks.length, 0);
+eq('empty library has no collections', bookmarks.collections.length, 0);
+eq('empty counts', bookmarks.counts, {
+  all: 0,
+  favorites: 0,
+  trash: 0,
+  archived: 0,
+  unsorted: 0,
+  byCollection: {}
+});
+check('no load error on an empty library', bookmarks.loadError === null);
+
+/* --------------------------------- Tags ---------------------------------- */
+
+const vueTag = await tags.createTag('Vue');
+eq('tag name is stored as given', vueTag.name, 'Vue');
+check('tag receives a palette color', vueTag.color.startsWith('#'));
+
+const sameTag = await tags.createTag('  #vue  ');
+eq('tag creation is case-insensitive and idempotent', sameTag.id, vueTag.id);
+eq('tag list holds one tag', tags.tags.length, 1);
+
+const tsTag = await tags.createTag('typescript');
+eq('second tag is distinct', tsTag.id !== vueTag.id, true);
+eq('tags are sorted alphabetically', tags.sortedTags.map((tag) => tag.name), ['typescript', 'Vue']);
+
+let invalidNameError = null;
+try {
+  await tags.createTag('   ');
+} catch (error) {
+  invalidNameError = error;
+}
+check('blank tag names are rejected', invalidNameError instanceof InvalidTagNameError);
+
+let tooLongError = null;
+try {
+  await tags.createTag('x'.repeat(41));
+} catch (error) {
+  tooLongError = error;
+}
+check('over-long tag names are rejected', tooLongError instanceof InvalidTagNameError);
+
+let duplicateError = null;
+try {
+  await tags.renameTag(tsTag.id, 'vue');
+} catch (error) {
+  duplicateError = error;
+}
+check('renaming onto an existing tag is rejected', duplicateError instanceof InvalidTagNameError);
+
+/* ------------------------------ Add bookmark ----------------------------- */
+
+const firstId = await bookmarks.addBookmark({
+  url: 'https://github.com/vuejs/core',
+  title: 'vuejs/core',
+  description: 'The progressive framework',
+  domain: 'github.com',
+  favicon_url: 'https://www.google.com/s2/favicons?domain=github.com&sz=128',
+  cover_image_url: null,
+  collection_id: null,
+  tag_ids: [vueTag.id]
+});
+
+eq('bookmark count', bookmarks.bookmarks.length, 1);
+eq('new bookmark is marked pending insert', bookmarks.bookmarks[0].sync_status, 'pending_insert');
+eq('new bookmark joins its tags', bookmarks.findById(firstId).tags.map((tag) => tag.name), ['Vue']);
+check('new bookmark resolves its collection to null', bookmarks.findById(firstId).collection === null);
+
+const actionsAfterCapture = await outboxActions();
+check('bookmark insert is queued', actionsAfterCapture.includes('bookmarks:INSERT'));
+check('tag assignment insert is queued', actionsAfterCapture.includes('bookmark_tags:INSERT'));
+
+const storedBookmark = await db.bookmarks.get(firstId);
+check('bookmark is persisted in IndexedDB', storedBookmark !== undefined);
+await tags.refreshUsage();
+eq('tag usage counts the bookmark', tags.usage[vueTag.id], 1);
+
+/* ------------------------- Payload boundary hygiene ---------------------- */
+
+const dirtyPayload = prepareRemotePayload({
+  id: 'x',
+  title: 'kept',
+  sync_status: 'pending_insert',
+  last_synced_at: '2026-01-01T00:00:00.000Z'
+});
+eq('local-only columns are stripped from remote payloads', Object.keys(dirtyPayload).sort(), ['id', 'title']);
+
+/* ------------------------------ State changes ---------------------------- */
+
+await bookmarks.toggleFavorite(firstId);
+check('favorite toggles on', bookmarks.findById(firstId).is_favorite === true);
+await bookmarks.toggleFavorite(firstId);
+check('favorite toggles off', bookmarks.findById(firstId).is_favorite === false);
+await bookmarks.toggleFavorite(firstId);
+
+const favoriteUpdates = (await outboxFor(firstId)).filter((item) => item.action === 'UPDATE');
+const favoritePayloads = favoriteUpdates.map((item) => item.payload);
+check('each favorite toggle is queued', favoriteUpdates.length === 3);
+check(
+  'update payloads record both favourite states',
+  favoritePayloads.some((payload) => payload.is_favorite === true) &&
+    favoritePayloads.some((payload) => payload.is_favorite === false)
+);
+check(
+  'every update payload is timestamped',
+  favoritePayloads.every((payload) => typeof payload.updated_at === 'string')
+);
+check(
+  'update payloads omit unrelated columns',
+  favoritePayloads.every((payload) => payload.title === undefined)
+);
+
+await bookmarks.updateBookmark(firstId, {
+  title: 'Vue core repository',
+  description: 'Updated description',
+  note: 'Read the reactivity guide',
+  collection_id: null
+});
+check('metadata patch is applied', bookmarks.findById(firstId).title === 'Vue core repository');
+check('note is stored', bookmarks.findById(firstId).note === 'Read the reactivity guide');
+
+/* -------------------------------- Tag diff ------------------------------- */
+
+await bookmarks.setBookmarkTags(firstId, [tsTag.id]);
+eq('tags are replaced, not merged', await pivotIdsFor(firstId), [tsTag.id]);
+eq(
+  'pivot removal and insertion are queued',
+  (await outboxActions()).filter((action) => action.startsWith('bookmark_tags')).length,
+  3
+);
+
+await tags.refreshUsage();
+eq('usage moves to the new tag', tags.usage[tsTag.id], 1);
+check('old tag usage dropped', tags.usage[vueTag.id] === undefined);
+
+/* --------------------------------- Trash --------------------------------- */
+
+await bookmarks.setTrashState(firstId, true);
+check('bookmark is in the trash', bookmarks.findById(firstId).is_trash === true);
+eq('trashing preserves tag associations', await pivotIdsFor(firstId), [tsTag.id]);
+eq('trash count reflects it', bookmarks.counts.trash, 1);
+eq('all count excludes trash', bookmarks.counts.all, 0);
+
+await tags.refreshUsage();
+check('trashed bookmarks stop counting toward tag usage', tags.usage[tsTag.id] === undefined);
+
+await bookmarks.setTrashState(firstId, false);
+check('restoring brings the bookmark back', bookmarks.findById(firstId).is_trash === false);
+eq('restored tags survive', bookmarks.findById(firstId).tags.map((tag) => tag.name), ['typescript']);
+
+await bookmarks.setArchiveState(firstId, true);
+check('archive flag is set', bookmarks.findById(firstId).is_archived === true);
+eq('archived items leave the default scope', bookmarks.filteredBookmarks.length, 0);
+await bookmarks.setArchiveState(firstId, false);
+
+/* ----------------------------- Search scopes ----------------------------- */
+
+await bookmarks.addBookmark({
+  url: 'https://svelte.dev/docs',
+  title: 'Svelte docs',
+  description: 'Cybernetically enhanced web apps',
+  domain: 'svelte.dev',
+  favicon_url: null,
+  cover_image_url: null,
+  collection_id: null,
+  tag_ids: [vueTag.id]
+});
+
+eq('two live bookmarks', bookmarks.counts.all, 2);
+
+bookmarks.setScope({ kind: 'favorites' });
+eq('favorites scope keeps only favorites', bookmarks.filteredBookmarks.map((b) => b.id), [firstId]);
+
+bookmarks.setScope({ kind: 'trash' });
+eq('trash scope is empty again', bookmarks.filteredBookmarks.length, 0);
+
+bookmarks.setScope({ kind: 'all' });
+eq('all scope ignores archived and trashed', bookmarks.filteredBookmarks.length, 2);
+
+bookmarks.setSearchQuery('#typescript');
+eq('tag operator filters the stream', bookmarks.filteredBookmarks.map((b) => b.id), [firstId]);
+bookmarks.setSearchQuery('site:svelte');
+eq('site operator filters by domain', bookmarks.filteredBookmarks.map((b) => b.domain), ['svelte.dev']);
+bookmarks.setSearchQuery('reactivity');
+eq('free text matches the note', bookmarks.filteredBookmarks.map((b) => b.id), [firstId]);
+bookmarks.setSearchQuery('is:nonsense');
+eq('unknown operator degrades to text search', bookmarks.filteredBookmarks.length, 0);
+bookmarks.setSearchQuery('');
+check('hasActiveSearch is false when idle', bookmarks.hasActiveSearch === false);
+
+/* -------------------------------- Sorting -------------------------------- */
+
+bookmarks.setSort('title_asc');
+eq(
+  'title sort is applied',
+  bookmarks.filteredBookmarks.map((b) => b.title),
+  ['Svelte docs', 'Vue core repository']
+);
+bookmarks.setSort('domain_asc');
+eq('domain sort is applied', bookmarks.filteredBookmarks.map((b) => b.domain), ['github.com', 'svelte.dev']);
+bookmarks.setSort('created_desc');
+
+/* ------------------------------ Collections ------------------------------ */
+
+const collection = await bookmarks.createCollection('Reading list');
+check('collection is created', bookmarks.collections.some((item) => item.id === collection.id));
+eq('collection insert is queued', (await outboxFor(collection.id)).map((i) => i.action), ['INSERT']);
+
+let duplicateCollectionError = null;
+try {
+  await bookmarks.createCollection('reading LIST');
+} catch (error) {
+  duplicateCollectionError = error;
+}
+check('duplicate collection names are rejected', duplicateCollectionError instanceof Error);
+
+await bookmarks.renameCollection(collection.id, 'Deep reading');
+check('collection rename is applied', bookmarks.collections.find((c) => c.id === collection.id).name === 'Deep reading');
+
+await bookmarks.updateCollectionAppearance(collection.id, { color: '#3b82f6', icon: 'book' });
+const recolored = bookmarks.collections.find((c) => c.id === collection.id);
+check('collection appearance is applied', recolored.color === '#3b82f6' && recolored.icon === 'book');
+
+await bookmarks.updateBookmark(firstId, { collection_id: collection.id });
+eq('bookmark moves into the collection', bookmarks.counts.byCollection[collection.id], 1);
+
+bookmarks.setScope({ kind: 'collection', id: collection.id });
+eq('collection scope shows its bookmarks', bookmarks.filteredBookmarks.map((b) => b.id), [firstId]);
+bookmarks.setScope({ kind: 'unsorted' });
+eq('unsorted scope shows uncollected bookmarks', bookmarks.filteredBookmarks.map((b) => b.domain), ['svelte.dev']);
+bookmarks.setScope({ kind: 'all' });
+
+/* ------------------------------ Batch engine ----------------------------- */
+
+bookmarks.selectAllVisible();
+eq('select all selects the visible stream', bookmarks.selectedIds.size, 2);
+check('all visible selected flag', bookmarks.allVisibleSelected === true);
+
+bookmarks.invertSelection();
+eq('invert clears a full selection', bookmarks.selectedIds.size, 0);
+
+bookmarks.selectAllVisible();
+await bookmarks.bulkAddTags([vueTag.id]);
+eq('bulk tagging clears the selection', bookmarks.selectedIds.size, 0);
+await bookmarks.loadBookmarks();
+check(
+  'bulk tagging applied to every bookmark',
+  bookmarks.bookmarks.every((bookmark) => bookmark.tags.some((tag) => tag.name === 'Vue'))
+);
+
+bookmarks.selectAllVisible();
+await bookmarks.bulkFavorite();
+check('bulk favorite applied', bookmarks.bookmarks.every((bookmark) => bookmark.is_favorite));
+
+bookmarks.selectAllVisible();
+await bookmarks.bulkArchive();
+check('bulk archive applied', bookmarks.bookmarks.every((bookmark) => bookmark.is_archived));
+eq('archived items are hidden from the default stream', bookmarks.filteredBookmarks.length, 0);
+
+// Archived items are outside the default scope, so trash them from their own scope.
+bookmarks.setScope({ kind: 'archived' });
+bookmarks.selectAllVisible();
+eq('archived scope exposes every archived bookmark', bookmarks.selectedIds.size, 2);
+await bookmarks.bulkTrash();
+check('bulk trash applied', bookmarks.bookmarks.every((bookmark) => bookmark.is_trash));
+eq('everything is in the trash', bookmarks.counts.trash, 2);
+eq('trashing empties the archived scope', bookmarks.counts.archived, 0);
+
+bookmarks.setScope({ kind: 'trash' });
+bookmarks.selectAllVisible();
+await bookmarks.bulkRestore();
+check('bulk restore applied', bookmarks.bookmarks.every((bookmark) => !bookmark.is_trash));
+bookmarks.setScope({ kind: 'all' });
+eq('restored bookmarks return to the default stream', bookmarks.filteredBookmarks.length, 2);
+
+/* --------------------------- Collections removal ------------------------- */
+
+await bookmarks.deleteCollection(collection.id);
+check('collection is deleted', !bookmarks.collections.some((c) => c.id === collection.id));
+check(
+  'bookmarks of a deleted collection become unsorted',
+  bookmarks.bookmarks.every((bookmark) => bookmark.collection_id === null)
+);
+const collectionActions = (await outboxFor(collection.id)).map((item) => item.action);
+check('collection insert was queued', collectionActions.includes('INSERT'));
+check('collection delete is queued', collectionActions.includes('DELETE'));
+
+/* ---------------------------- Permanent delete --------------------------- */
+
+const secondBookmark = bookmarks.bookmarks.find((bookmark) => bookmark.id !== firstId);
+await bookmarks.deleteForever(secondBookmark.id);
+check('permanently deleted bookmark is gone', bookmarks.findById(secondBookmark.id) === undefined);
+eq('its tag pivots are purged', await pivotIdsFor(secondBookmark.id), []);
+const deleteQueue = await db.sync_queue.toArray();
+check(
+  'permanent delete queues the remote bookmark delete',
+  deleteQueue.some(
+    (item) =>
+      item.table_name === 'bookmarks' &&
+      item.record_id === secondBookmark.id &&
+      item.action === 'DELETE'
+  )
+);
+check(
+  'permanent delete queues the remote pivot deletes',
+  deleteQueue.some(
+    (item) =>
+      item.table_name === 'bookmark_tags' &&
+      item.record_id.startsWith(`${secondBookmark.id}:`) &&
+      item.action === 'DELETE'
+  )
+);
+
+/* ------------------------------ Tag deletion ----------------------------- */
+
+await tags.deleteTag(tsTag.id);
+check('tag is deleted', !tags.tags.some((tag) => tag.id === tsTag.id));
+eq('only the deleted tag associations are purged', await pivotIdsFor(firstId), [vueTag.id].sort());
+check(
+  'no surviving association references the deleted tag',
+  (await db.bookmark_tags.toArray()).every((pivot) => pivot.tag_id !== tsTag.id)
+);
+const tagActions = (await outboxFor(tsTag.id)).map((item) => item.action);
+check('tag insert was queued', tagActions.includes('INSERT'));
+check('tag delete is queued', tagActions.includes('DELETE'));
+check(
+  'tag deletion also queues its association removals',
+  (await db.sync_queue.toArray()).some(
+    (item) => item.table_name === 'bookmark_tags' && item.action === 'DELETE'
+  )
+);
+
+/* ------------------------------ Reload fidelity -------------------------- */
+
+await bookmarks.loadBookmarks();
+eq('reloaded stream matches the database', bookmarks.bookmarks.length, await db.bookmarks.count());
+
+const persisted = await db.bookmarks.get(firstId);
+check('persisted rows carry replication metadata', typeof persisted.sync_status === 'string');
+check('pending rows have no sync timestamp yet', persisted.last_synced_at === null);
+
+/* --------------------------------- Report -------------------------------- */
+
+await server.close();
+
+console.log(`verify-stores: ${passed} checks passed, ${failures.length} failed`);
+if (failures.length > 0) {
+  failures.forEach((failure) => console.error(`  FAIL: ${failure}`));
+  process.exit(1);
+}

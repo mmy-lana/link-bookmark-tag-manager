@@ -56,6 +56,12 @@ export const OFFLINE_ANONYMOUS_USER_ID = 'offline-anonymous-user';
 /** Maximum delivery attempts before an outbox entry is parked for manual retry. */
 export const MAX_RETRY_ATTEMPTS = 5;
 
+/** First retry delay; doubled on every subsequent failed attempt. */
+const RETRY_BASE_DELAY_MS = 2_000;
+
+/** Upper bound for the exponential backoff window. */
+const RETRY_MAX_DELAY_MS = 5 * 60_000;
+
 /** Background flush cadence while mutations are pending. */
 const AUTO_FLUSH_INTERVAL_MS = 30_000;
 
@@ -129,8 +135,12 @@ function splitCompositeKey(recordId: string): { bookmarkId: string; tagId: strin
   };
 }
 
-/** Removes IndexedDB-only columns before a payload is sent to Postgres. */
-function stripLocalOnlyColumns(payload: Record<string, unknown>): Record<string, unknown> {
+/**
+ * Removes IndexedDB-only columns before a payload is sent to Postgres.
+ * Exported because it is the contract boundary between the local replica and the
+ * remote schema, and is asserted directly by `pnpm run verify:stores`.
+ */
+export function prepareRemotePayload(payload: Record<string, unknown>): Record<string, unknown> {
   const clean: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(payload)) {
     if ((LOCAL_ONLY_COLUMNS as readonly string[]).includes(key)) continue;
@@ -185,7 +195,7 @@ function runWithMutex<T>(operation: () => Promise<T>): Promise<T> {
 
 /** Sends one queued mutation to Supabase and reports the failure message. */
 async function deliverMutation(item: SyncMutationRecord): Promise<string | null> {
-  const payload = stripLocalOnlyColumns(item.payload);
+  const payload = prepareRemotePayload(item.payload);
 
   if (item.action === 'DELETE') {
     if (item.table_name === 'bookmark_tags') {
@@ -225,6 +235,21 @@ async function deliverMutation(item: SyncMutationRecord): Promise<string | null>
   return error ? error.message : null;
 }
 
+/** True when an entry's backoff window has elapsed and it may be retried. */
+export function isReadyForRetry(item: SyncMutationRecord, now: number = Date.now()): boolean {
+  if (!item.next_attempt_at) return true;
+  return new Date(item.next_attempt_at).getTime() <= now;
+}
+
+/**
+ * Exponential backoff with full jitter: `base * 2^attempts`, capped, then
+ * randomized so a fleet of clients does not retry in lockstep.
+ */
+export function computeBackoffMs(attempts: number): number {
+  const exponential = Math.min(RETRY_BASE_DELAY_MS * 2 ** attempts, RETRY_MAX_DELAY_MS);
+  return Math.round(exponential / 2 + Math.random() * (exponential / 2));
+}
+
 /** Drains the outbox in chronological order. Never throws. */
 async function processSyncQueueInternal(): Promise<void> {
   if (!navigator.onLine || isSyncing.value) return;
@@ -236,13 +261,16 @@ async function processSyncQueueInternal(): Promise<void> {
   }
 
   isSyncing.value = true;
-  syncError.value = null;
 
   try {
     const pendingMutations = await db.sync_queue.orderBy('created_at').toArray();
+    let failuresThisRun = 0;
 
     for (const item of pendingMutations) {
+      // Parked entries wait for an explicit retry; backing-off entries wait out
+      // their window, while later entries are still eligible for delivery.
       if (item.attempts >= MAX_RETRY_ATTEMPTS) continue;
+      if (!isReadyForRetry(item)) continue;
       if (!navigator.onLine) break;
 
       let failure: string | null = null;
@@ -254,9 +282,12 @@ async function processSyncQueueInternal(): Promise<void> {
       }
 
       if (failure) {
+        const attempts = item.attempts + 1;
+        failuresThisRun += 1;
         await db.sync_queue.update(item.id, {
-          attempts: item.attempts + 1,
-          last_error: failure
+          attempts,
+          last_error: failure,
+          next_attempt_at: new Date(Date.now() + computeBackoffMs(attempts)).toISOString()
         });
         syncError.value = failure;
         continue;
@@ -267,11 +298,31 @@ async function processSyncQueueInternal(): Promise<void> {
         await markRecordSynced(item.table_name, item.record_id);
       }
     }
+
+    // The error banner must mirror the outbox, not just this run: a flush that
+    // only skips entries inside their backoff window keeps reporting the last
+    // recorded failure, and clears the message once everything is delivered.
+    if (failuresThisRun === 0) {
+      const stillFailing = (await db.sync_queue.toArray()).find(
+        (item) => typeof item.last_error === 'string' && item.last_error.length > 0
+      );
+      syncError.value = stillFailing?.last_error ?? null;
+    }
   } catch (error: unknown) {
     syncError.value = toErrorMessage(error, 'Unknown synchronization failure');
   } finally {
     isSyncing.value = false;
   }
+}
+
+/** Earliest scheduled retry across the outbox, used by the status pill. */
+async function readNextRetryAt(): Promise<string | null> {
+  if (!db.sync_queue.schema.indexes.some((index) => index.name === 'next_attempt_at')) {
+    return null;
+  }
+
+  const scheduled = await db.sync_queue.orderBy('next_attempt_at').first();
+  return scheduled?.next_attempt_at ?? null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -502,29 +553,41 @@ export async function resolveActiveUserId(): Promise<string> {
 
 /** Aggregates outbox counters for the sync status pill and settings panel. */
 export async function getSyncQueueStats(): Promise<SyncQueueStats> {
-  const [pendingCount, failedCount, oldest] = await Promise.all([
+  const [pendingCount, failedCount, oldest, nextRetryAt] = await Promise.all([
     db.sync_queue.where('attempts').below(MAX_RETRY_ATTEMPTS).count(),
     db.sync_queue.where('attempts').aboveOrEqual(MAX_RETRY_ATTEMPTS).count(),
-    db.sync_queue.orderBy('created_at').first()
+    db.sync_queue.orderBy('created_at').first(),
+    readNextRetryAt()
   ]);
 
   return {
     pendingCount,
     failedCount,
     oldestPendingAt: oldest?.created_at ?? null,
+    nextRetryAt,
     lastSyncedAt: lastSyncedAt.value
   };
 }
 
-/** Clears the retry ceiling so parked mutations are attempted again. */
+/**
+ * Clears the retry ceiling and backoff windows so parked mutations are
+ * attempted again immediately.
+ */
 export async function retryFailedMutations(): Promise<number> {
-  const parked = await db.sync_queue.where('attempts').aboveOrEqual(MAX_RETRY_ATTEMPTS).toArray();
+  const now = new Date().toISOString();
+
+  const revivable = await db.sync_queue
+    .filter((item) => item.attempts >= MAX_RETRY_ATTEMPTS || !isReadyForRetry(item))
+    .toArray();
 
   await db.sync_queue.bulkUpdate(
-    parked.map((item) => ({ key: item.id, changes: { attempts: 0, last_error: undefined } }))
+    revivable.map((item) => ({
+      key: item.id,
+      changes: { attempts: 0, last_error: undefined, next_attempt_at: undefined, created_at: now }
+    }))
   );
 
-  return parked.length;
+  return revivable.length;
 }
 
 export interface SupabaseSyncApi {

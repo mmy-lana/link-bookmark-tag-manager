@@ -7,7 +7,10 @@
     "dev": "vite",
     "build": "vue-tsc && vite build",
     "preview": "vite preview",
-    "verify:ui": "node scripts/verify-ui.mjs"
+    "verify:ui": "node scripts/verify-ui.mjs",
+    "verify:stores": "node scripts/verify-stores.mjs",
+    "verify": "pnpm run build && pnpm run verify:ui && pnpm run verify:stores && pnpm run verify:sync",
+    "verify:sync": "node scripts/verify-sync.mjs"
   },
   "dependencies": {
     "@lucide/vue": "^1.47.0",
@@ -21,6 +24,7 @@
     "@tailwindcss/vite": "latest",
     "@types/node": "latest",
     "@vitejs/plugin-vue": "latest",
+    "fake-indexeddb": "^6.2.5",
     "tailwindcss": "latest",
     "typescript": "^6.0.3",
     "vite": "latest",
