@@ -8,7 +8,7 @@
  * per query, so any number of components can consume them without registering
  * listeners of their own.
  */
-import { computed, onScopeDispose, readonly, ref, type ComputedRef, type Ref } from 'vue';
+import { computed, readonly, ref, type ComputedRef, type Ref } from 'vue';
 
 /** Breakpoint boundaries in CSS pixels, kept in sync with Tailwind defaults. */
 export const BREAKPOINTS = {
@@ -31,6 +31,13 @@ const DESKTOP_QUERY = '(min-width: 1024px)';
 /** Coarse pointer detection: hover-only affordances are unsafe here. */
 const TOUCH_QUERY = '(hover: none), (pointer: coarse)';
 
+/**
+ * Creates a document-lifetime reactive media query.
+ *
+ * These are app singletons created at module evaluation, outside any effect
+ * scope, so `onScopeDispose` cannot be used here (it would warn in the browser).
+ * The listeners intentionally live for the lifetime of the document instead.
+ */
 function createMediaQuery(query: string): Ref<boolean> {
   const matches = ref<boolean>(false);
 
@@ -41,13 +48,8 @@ function createMediaQuery(query: string): Ref<boolean> {
   const list = window.matchMedia(query);
   matches.value = list.matches;
 
-  const handleChange = (event: MediaQueryListEvent): void => {
+  list.addEventListener('change', (event: MediaQueryListEvent) => {
     matches.value = event.matches;
-  };
-
-  list.addEventListener('change', handleChange);
-  onScopeDispose(() => {
-    list.removeEventListener('change', handleChange);
   });
 
   return matches;

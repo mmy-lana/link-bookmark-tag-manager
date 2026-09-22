@@ -12,6 +12,7 @@
 import { createServer } from 'vite';
 import { createSSRApp, h } from 'vue';
 import { renderToString } from 'vue/server-renderer';
+import { createPinia } from 'pinia';
 
 const server = await createServer({
   server: { middlewareMode: true },
@@ -33,9 +34,17 @@ async function load(path) {
   return mod.default ?? mod;
 }
 
-async function render(component, props = {}, slots = {}) {
+/**
+ * Renders a component and returns its full HTML (teleported content included).
+ * `options.pinia` installs a store instance for components backed by Pinia.
+ */
+async function render(component, props = {}, slots = {}, options = {}) {
   const app = createSSRApp({ render: () => h(component, props, slots) });
   app.config.warnHandler = (message) => warnings.push(message);
+
+  if (options.pinia) {
+    app.use(createPinia());
+  }
 
   // Teleported content lands in the SSR context, so it is concatenated back to
   // make the assertions see the full rendered tree (backdrop + dialog).
@@ -222,6 +231,257 @@ check('success toast is polite', toastHtml.includes('aria-live="polite"'));
 check('toast renders title and description', toastHtml.includes('Sync failed') && toastHtml.includes('Network unreachable'));
 check('toast has a dismiss control', toastHtml.includes('aria-label="Dismiss notification"'));
 clearToasts();
+
+/* ============================ Phase 3 components ========================== */
+
+const FaviconImage = await load('/src/components/compound/FaviconImage.vue');
+const ViewSwitcher = await load('/src/components/compound/ViewSwitcher.vue');
+const NetworkSyncPill = await load('/src/components/compound/NetworkSyncPill.vue');
+const SearchTokenBar = await load('/src/components/compound/SearchTokenBar.vue');
+const TagSelector = await load('/src/components/compound/TagSelector.vue');
+const BulkActionBar = await load('/src/components/compound/BulkActionBar.vue');
+const BookmarkGridCard = await load('/src/components/features/bookmarks/BookmarkGridCard.vue');
+const BookmarkListRow = await load('/src/components/features/bookmarks/BookmarkListRow.vue');
+const BookmarkHeadline = await load('/src/components/features/bookmarks/BookmarkHeadline.vue');
+const { buildBookmarkActionItems, isBookmarkActionId } = await server.ssrLoadModule(
+  '/src/composables/useBookmarkActions.ts'
+);
+
+/** Builds a complete BookmarkWithDetails fixture with overridable fields. */
+function bookmark(overrides = {}) {
+  return {
+    id: 'b1',
+    user_id: 'u1',
+    collection_id: null,
+    url: 'https://github.com/vuejs/core',
+    title: 'vuejs/core',
+    description: 'Vue.js is a progressive framework.',
+    note: '',
+    cover_image_url: null,
+    favicon_url: 'https://www.google.com/s2/favicons?domain=github.com&sz=128',
+    domain: 'github.com',
+    is_favorite: false,
+    is_archived: false,
+    is_trash: false,
+    created_at: '2026-03-04T10:00:00.000Z',
+    updated_at: '2026-03-04T10:00:00.000Z',
+    sync_status: 'synced',
+    last_synced_at: null,
+    tags: [],
+    collection: null,
+    ...overrides
+  };
+}
+
+const tag = (id, name, color = '#71717a') => ({
+  id,
+  name,
+  color,
+  user_id: 'u1',
+  created_at: '2026-01-01T00:00:00.000Z',
+  updated_at: '2026-01-01T00:00:00.000Z',
+  sync_status: 'synced',
+  last_synced_at: null
+});
+
+/* ------------------------------- FaviconImage ----------------------------- */
+
+const faviconRemote = await render(FaviconImage, {
+  src: 'https://example.com/favicon.ico',
+  domain: 'example.com',
+  alt: 'example.com favicon'
+});
+check('favicon renders the image when a src exists', faviconRemote.includes('<img'));
+check('favicon image carries an alt text', faviconRemote.includes('alt="example.com favicon"'));
+check('favicon requests no referrer', faviconRemote.includes('referrerpolicy="no-referrer"'));
+
+const faviconFallback = await render(FaviconImage, { src: null, domain: 'news.ycombinator.com' });
+check('favicon falls back to a letter badge', faviconFallback.includes('>N<'));
+check('fallback badge uses a deterministic color', /background-color:hsl\(\d+ 52% 42%\)/.test(faviconFallback));
+check('fallback badge is hidden from assistive tech', faviconFallback.includes('aria-hidden="true"'));
+
+const faviconSameDomainA = await render(FaviconImage, { src: null, domain: 'github.com' });
+const faviconSameDomainB = await render(FaviconImage, { src: null, domain: 'www.github.com' });
+check(
+  'fallback color ignores the www prefix',
+  faviconSameDomainA.match(/hsl\(\d+/)?.[0] === faviconSameDomainB.match(/hsl\(\d+/)?.[0]
+);
+
+const faviconWordless = await render(FaviconImage, { src: null, domain: '---' });
+check('favicon falls back to a globe without letters', faviconWordless.includes('<svg'));
+
+/* ------------------------------- ViewSwitcher ----------------------------- */
+
+const switcher = await render(ViewSwitcher, {
+  modelValue: 'grid',
+  'onUpdate:modelValue': () => {}
+});
+check('switcher exposes a labelled group', switcher.includes('role="group"') && switcher.includes('aria-label="Layout"'));
+check('switcher renders three layouts', (switcher.match(/aria-pressed=/g) ?? []).length === 3);
+check('switcher marks the active layout', switcher.includes('aria-pressed="true"'));
+check('switcher uses roving tabindex', (switcher.match(/tabindex="-1"/g) ?? []).length === 2);
+check('switcher keeps touch targets', switcher.includes('min-h-11'));
+
+const switcherHeadline = await render(ViewSwitcher, {
+  modelValue: 'headline',
+  'onUpdate:modelValue': () => {},
+  showLabels: true
+});
+check('switcher renders labels on demand', switcherHeadline.includes('Headline'));
+
+/* ------------------------------ NetworkSyncPill --------------------------- */
+
+const syncPill = await render(NetworkSyncPill, {}, {}, { pinia: true });
+check('sync pill renders an accessible status', /aria-label="Sync status: [^"]+"/.test(syncPill));
+check('sync pill explains the state in a tooltip', syncPill.includes('title="'));
+check('sync pill without credentials reports local-only mode', syncPill.includes('Local only'));
+
+const syncPillIcon = await render(NetworkSyncPill, { variant: 'icon' }, {}, { pinia: true });
+// The status text must stay in the accessible name, but the visible label span goes away.
+check(
+  'compact sync pill hides its visible label only',
+  !syncPillIcon.includes('max-w-32') && syncPillIcon.includes('aria-label="Sync status:')
+);
+
+/* ------------------------------ SearchTokenBar ---------------------------- */
+
+const tokenBar = await render(SearchTokenBar, {
+  modelValue: '#vue site:github.com docs',
+  'onUpdate:modelValue': () => {}
+});
+check('search bar renders a search role', tokenBar.includes('role="search"'));
+check('search bar renders tag chip', tokenBar.includes('#vue'));
+check('search bar renders site chip', tokenBar.includes('site:github.com'));
+check('search bar renders free-term chip', tokenBar.includes('docs'));
+check('search chips are removable with a label', tokenBar.includes('aria-label="Remove filter #vue"'));
+check('search bar documents the operators', tokenBar.includes('id="search-token-hint'));
+check('search bar offers a clear action', tokenBar.includes('aria-label="Clear search"'));
+
+const tokenBarEmpty = await render(SearchTokenBar, {
+  modelValue: '',
+  'onUpdate:modelValue': () => {}
+});
+check('empty search bar hides the clear action', !tokenBarEmpty.includes('aria-label="Clear search"'));
+check('empty search bar shows the operator placeholder', tokenBarEmpty.includes('placeholder="Search bookmarks'));
+
+/* -------------------------------- TagSelector ---------------------------- */
+
+const selector = await render(TagSelector, {
+  modelValue: ['t1'],
+  availableTags: [tag('t1', 'vue'), tag('t2', 'typescript', '#3178c6')],
+  'onUpdate:modelValue': () => {},
+  create: () => {}
+});
+check('tag selector renders selected tags', selector.includes('vue'));
+check('tag selector removes with a label', selector.includes('aria-label="Remove tag vue"'));
+check('tag selector is a collapsed combobox', selector.includes('role="combobox"') && selector.includes('aria-expanded="false"'));
+check('tag selector listbox is closed until focus', !selector.includes('role="listbox"'));
+
+const selectorEmpty = await render(TagSelector, {
+  modelValue: [],
+  availableTags: [],
+  'onUpdate:modelValue': () => {},
+  create: () => {}
+});
+check('tag selector renders with no tags', selectorEmpty.includes('role="combobox"'));
+
+/* ----------------------------- Bookmark layouts -------------------------- */
+
+const cardNoCover = await render(BookmarkGridCard, {
+  bookmark: bookmark({ tags: [tag('t1', 'vue')] }),
+  isSelected: false,
+  select: () => {},
+  inspect: () => {},
+  'toggle-favorite': () => {},
+  'toggle-archive': () => {},
+  'move-to-trash': () => {},
+  restore: () => {},
+  'delete-forever': () => {},
+  'copy-link': () => {},
+  'tag-click': () => {}
+});
+check(
+  'card shows the domain plate without a cover',
+  !cardNoCover.includes('object-cover') && cardNoCover.includes('aspect-video')
+);
+check('card renders the title', cardNoCover.includes('vuejs/core'));
+check('card renders the description when no note exists', cardNoCover.includes('progressive framework'));
+check('card renders tag pills', cardNoCover.includes('Filter by #vue'));
+check('card offers a visit link', cardNoCover.includes('rel="noopener noreferrer"'));
+check('card selection control is labelled', cardNoCover.includes('aria-label="Select vuejs/core"'));
+check('card favourite control is labelled', cardNoCover.includes('aria-label="Add vuejs/core to favorites"'));
+check('card actions menu is labelled', cardNoCover.includes('aria-label="Actions for vuejs/core"'));
+check('card does not nest a menu inside a link', !/<a[^>]*>[^<]*<button/.test(cardNoCover));
+
+const cardWithCover = await render(BookmarkGridCard, {
+  bookmark: bookmark({ cover_image_url: 'https://example.com/og.png', is_selected: undefined }),
+  isSelected: true
+});
+check('card renders the cover image when available', cardWithCover.includes('src="https://example.com/og.png"'));
+check('selected card is marked pressed', cardWithCover.includes('aria-pressed="true"'));
+
+const row = await render(BookmarkListRow, {
+  bookmark: bookmark({
+    tags: [tag('t1', 'vue'), tag('t2', 'ts'), tag('t3', 'docs')],
+    note: 'Read the composition API guide'
+  }),
+  isSelected: false
+});
+check('row renders a single-line title', row.includes('vuejs/core'));
+check('row overflows extra tags into a counter', row.includes('+1'));
+check('row shows the note as a tooltip', row.includes('title="Read the composition API guide"'));
+check('row shows the domain', row.includes('github.com'));
+
+const headline = await render(BookmarkHeadline, {
+  bookmark: bookmark({
+    note: 'My own takeaway from this article',
+    is_archived: true,
+    tags: [tag('t1', 'vue')]
+  }),
+  isSelected: false
+});
+check('headline renders the note excerpt', headline.includes('My own takeaway from this article'));
+check('headline marks a personal note', headline.includes('border-amber-300'));
+check('headline flags archived items', headline.includes('Archived'));
+check('headline renders tags', headline.includes('Filter by #vue'));
+
+/* ------------------------------- BulkActionBar --------------------------- */
+
+const bulkBar = await render(BulkActionBar, {
+  selectedCount: 3,
+  visibleCount: 10,
+  collections: [{ id: 'c1', name: 'Reading list' }]
+});
+check('bulk bar is a labelled toolbar', bulkBar.includes('role="toolbar"') && bulkBar.includes('aria-label="Bulk actions"'));
+check('bulk bar announces the count', bulkBar.includes('3 selected'));
+check('bulk bar offers select-all while partial', bulkBar.includes('Select all'));
+check('bulk bar offers inversion', bulkBar.includes('Invert'));
+check('bulk bar offers tagging', bulkBar.includes('aria-label="Add tags to selection"'));
+check('bulk bar offers collection move', bulkBar.includes('aria-label="Move selection to a collection"'));
+check('bulk bar offers favourite', bulkBar.includes('aria-label="Mark selection as favorite"'));
+check('bulk bar offers archive', bulkBar.includes('aria-label="Archive selection"'));
+check('bulk bar offers trash', bulkBar.includes('aria-label="Move selection to trash"'));
+check('bulk bar floats above the bottom safe area', bulkBar.includes('bottom-safe'));
+check('bulk bar keeps touch targets', bulkBar.includes('min-h-11'));
+
+const bulkBarComplete = await render(BulkActionBar, { selectedCount: 10, visibleCount: 10 });
+check('bulk bar hides select-all once complete', !bulkBarComplete.includes('Select all'));
+
+/* --------------------------- Bookmark action menu ------------------------ */
+
+const liveActions = buildBookmarkActionItems(bookmark({ is_favorite: true }));
+check('action menu offers opening and copying', liveActions.map((i) => i.id).includes('open-link') && liveActions.map((i) => i.id).includes('copy-link'));
+check('action menu labels favourite removal', liveActions.some((i) => i.label === 'Remove from favorites'));
+check('action menu offers archiving a live bookmark', liveActions.some((i) => i.id === 'toggle-archive'));
+check('action menu offers trashing a live bookmark', liveActions.some((i) => i.id === 'move-to-trash'));
+check('action menu never offers delete on a live bookmark', !liveActions.some((i) => i.id === 'delete-forever'));
+
+const trashedActions = buildBookmarkActionItems(bookmark({ is_trash: true, is_archived: true }));
+check('action menu offers restore for trashed items', trashedActions.some((i) => i.id === 'restore'));
+check('action menu offers permanent delete for trashed items', trashedActions.some((i) => i.id === 'delete-forever'));
+check('action menu omits archive for trashed items', !trashedActions.some((i) => i.id === 'toggle-archive'));
+check('danger tone is used for destructive entries', trashedActions.find((i) => i.id === 'delete-forever')?.tone === 'danger');
+check('action ids are validated', isBookmarkActionId('move-to-trash') && !isBookmarkActionId('nope'));
 
 /* --------------------------- Composables under SSR ------------------------ */
 

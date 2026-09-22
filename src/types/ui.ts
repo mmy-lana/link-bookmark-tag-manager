@@ -8,8 +8,21 @@
  */
 import type { Component } from 'vue';
 
-/** Visual weight of a button. */
-export type ButtonVariant = 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger' | 'danger-ghost';
+/**
+ * Visual weight of a button.
+ *
+ * `inverse` and `danger-inverse` target coloured surfaces: the bulk action bar
+ * is a dark bar in light mode and a light bar in dark mode.
+ */
+export type ButtonVariant =
+  | 'primary'
+  | 'secondary'
+  | 'outline'
+  | 'ghost'
+  | 'danger'
+  | 'danger-ghost'
+  | 'inverse'
+  | 'danger-inverse';
 
 /** Height/padding scale of a button. Every size keeps a 44px target on touch. */
 export type ButtonSize = 'sm' | 'md' | 'lg' | 'icon';

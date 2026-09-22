@@ -58,7 +58,11 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   danger:
     'bg-red-600 text-white hover:bg-red-700 active:bg-red-800 border border-transparent shadow-xs',
   'danger-ghost':
-    'bg-transparent text-red-600 hover:bg-red-50 active:bg-red-100 border border-transparent dark:text-red-400 dark:hover:bg-red-950/40'
+    'bg-transparent text-red-600 hover:bg-red-50 active:bg-red-100 border border-transparent dark:text-red-400 dark:hover:bg-red-950/40',
+  inverse:
+    'bg-transparent text-zinc-100 hover:bg-white/10 active:bg-white/15 border border-transparent dark:text-zinc-900 dark:hover:bg-zinc-900/10',
+  'danger-inverse':
+    'bg-transparent text-red-300 hover:bg-red-500/20 active:bg-red-500/25 border border-transparent dark:text-red-600 dark:hover:bg-red-50'
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
