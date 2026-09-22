@@ -270,7 +270,7 @@ function handleKeydown(event: KeyboardEvent): void {
               ? 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
               : 'text-zinc-700 dark:text-zinc-200'
           "
-          @mousedown.prevent="addTag(tag)"
+          @pointerdown.prevent="addTag(tag)"
           @mousemove="activeIndex = index"
         >
           <span
@@ -292,7 +292,7 @@ function handleKeydown(event: KeyboardEvent): void {
               ? 'bg-zinc-100 dark:bg-zinc-800 text-blue-700 dark:text-blue-300'
               : 'text-blue-600 dark:text-blue-400'
           "
-          @mousedown.prevent="createTag"
+          @pointerdown.prevent="createTag"
           @mousemove="activeIndex = suggestions.length"
         >
           <Plus class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
