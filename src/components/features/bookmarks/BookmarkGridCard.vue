@@ -17,7 +17,8 @@ import FaviconImage from '@/components/compound/FaviconImage.vue';
 import {
   buildBookmarkActionItems,
   isBookmarkActionId,
-  openBookmarkInNewTab
+  openBookmarkInNewTab,
+  resolveSafeHref
 } from '@/composables/useBookmarkActions';
 import type { BookmarkWithDetails } from '@/types/bookmark';
 
@@ -250,7 +251,7 @@ function handleAction(actionId: string): void {
       class="border-t border-zinc-100 dark:border-zinc-800 px-1.5 flex items-center justify-between bg-zinc-50/60 dark:bg-zinc-900/60"
     >
       <a
-        :href="props.bookmark.url"
+        :href="resolveSafeHref(props.bookmark.url)"
         target="_blank"
         rel="noopener noreferrer"
         class="min-h-11 min-w-11 inline-flex items-center justify-center gap-1.5 px-2 rounded-lg text-xs text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 transition-colors"

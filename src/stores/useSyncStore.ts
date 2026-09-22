@@ -165,9 +165,13 @@ export const useSyncStore = defineStore('sync', (): SyncStoreState => {
   /**
    * Transfers guest-mode ownership to the account that just signed in (DATA-03).
    *
-   * Must run after `initialize()` and before the first `syncNow()`, or the
-   * queued mutations would be delivered with the `offline-anonymous-user` owner
-   * id and rejected by the RLS owner check on every attempt.
+   * RACE-01: must run *before* `initialize()` — and therefore before the first
+   * `syncNow()`. Initializing first would attach the connectivity listeners and
+   * the background flush interval, so a flush could deliver a payload still
+   * carrying the `offline-anonymous-user` owner id while the rewrite was in
+   * flight; the RLS owner check rejects it, and the entry is then re-owned
+   * locally without ever being re-staged. Running the rewrite first keeps the
+   * engine idle until every queued payload belongs to the new session.
    */
   async function reassignAnonymousRecords(authenticatedUserId: string): Promise<number> {
     const migrated = await engine.reassignAnonymousRecords(authenticatedUserId);

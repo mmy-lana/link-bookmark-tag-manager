@@ -122,18 +122,19 @@ async function handleSubmit(): Promise<void> {
       }
 
       toastSuccess('Signed in', 'Synchronizing your library…');
-      // A previous sign-out disposed the engine; bring it back before syncing.
-      await syncStore.initialize();
 
-      // DATA-03: everything captured in guest mode still carries the
+      // DATA-03 / RACE-01: everything captured in guest mode still carries the
       // `offline-anonymous-user` owner id, which the RLS owner check would
-      // reject on every delivery. The replica is re-owned before the first
-      // flush, never after.
+      // reject on every delivery. The replica is re-owned *before* the engine is
+      // initialized: starting the listeners and the background flush first would
+      // let a flush deliver guest-stamped payloads concurrently with the rewrite.
       const authenticatedUserId = data.session?.user.id ?? data.user?.id;
       if (typeof authenticatedUserId === 'string' && authenticatedUserId.length > 0) {
         await syncStore.reassignAnonymousRecords(authenticatedUserId);
       }
 
+      // A previous sign-out disposed the engine; bring it back before syncing.
+      await syncStore.initialize();
       await syncStore.syncNow();
       await bookmarkStore.loadAll();
       await router.push({ name: 'dashboard' });
@@ -149,12 +150,12 @@ async function handleSubmit(): Promise<void> {
     // Supabase returns a user with no session when confirmation is required.
     if (data.session) {
       toastSuccess('Account created');
-      await syncStore.initialize();
 
-      // DATA-03: the account is brand new, but the device may already hold
-      // bookmarks captured as a guest; they belong to this user now.
+      // DATA-03 / RACE-01: the account is brand new, but the device may already
+      // hold bookmarks captured as a guest; they belong to this user now, and
+      // the re-ownership must complete before any background flush starts.
       await syncStore.reassignAnonymousRecords(data.session.user.id);
-
+      await syncStore.initialize();
       await syncStore.syncNow();
       await bookmarkStore.loadAll();
       await router.push({ name: 'dashboard' });

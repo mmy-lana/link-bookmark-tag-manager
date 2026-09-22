@@ -11,7 +11,13 @@ import { defineStore } from 'pinia';
 import { db } from '@/composables/useDexieStore';
 import { useSupabaseSync } from '@/composables/useSupabaseSync';
 import { createUuid } from '@/utils/id';
-import type { LocalTag, SyncStatus } from '@/types/bookmark';
+import type {
+  LocalTag,
+  SyncAction,
+  SyncMutationRecord,
+  SyncStatus,
+  SyncTableName
+} from '@/types/bookmark';
 
 /**
  * Palette used for automatically colored tags. Colors are chosen by hashing the
@@ -241,8 +247,52 @@ export const useTagStore = defineStore('tags', (): TagStoreState => {
   }
 
   /**
+   * Appends an entry to the outbox without leaving the surrounding Dexie
+   * transaction.
+   *
+   * `sync.stageMutation()` also triggers a flush, and a flush started inside an
+   * open transaction would read `sync_queue` from within it. The transactional
+   * paths therefore stage here and trigger exactly one flush once the
+   * transaction has committed.
+   */
+  function stageOutboxMutation(
+    table: SyncTableName,
+    recordId: string,
+    action: SyncAction,
+    payload: Record<string, unknown>
+  ): Promise<string> {
+    const entry: SyncMutationRecord = {
+      id: createUuid(),
+      table_name: table,
+      record_id: recordId,
+      action,
+      payload,
+      created_at: new Date().toISOString(),
+      attempts: 0
+    };
+
+    return db.sync_queue.add(entry);
+  }
+
+  /**
+   * Opportunistically flushes the outbox after a local write has committed.
+   * Mirrors the engine's own connectivity gate so an offline capture stays
+   * silent instead of surfacing a transport error.
+   */
+  function flushOutboxIfOnline(): void {
+    if (navigator.onLine) {
+      void sync.processSyncQueue();
+    }
+  }
+
+  /**
    * Deletes a tag and every association with it. Pivot rows are removed locally
    * and each removal is queued so the remote cascade matches.
+   *
+   * DATA-06: the local removals and the outbox entries that mirror them are one
+   * Dexie transaction with a single flush afterwards. Staging the deletes after
+   * the local transaction committed meant an interrupt in between left remote
+   * rows behind, so the next delta pull re-created the tag the user had removed.
    */
   async function deleteTag(id: string): Promise<void> {
     isMutating.value = true;
@@ -250,16 +300,28 @@ export const useTagStore = defineStore('tags', (): TagStoreState => {
     try {
       const pivots = await db.bookmark_tags.where('tag_id').equals(id).toArray();
 
-      await db.transaction('rw', [db.tags, db.bookmark_tags], async () => {
-        await db.bookmark_tags.where('tag_id').equals(id).delete();
-        await db.tags.delete(id);
-      });
+      await db.transaction(
+        'rw',
+        [db.tags, db.bookmark_tags, db.sync_queue],
+        async () => {
+          await db.bookmark_tags.where('tag_id').equals(id).delete();
+          await db.tags.delete(id);
 
-      for (const pivot of pivots) {
-        await sync.stageMutation('bookmark_tags', `${pivot.bookmark_id}:${pivot.tag_id}`, 'DELETE', {});
-      }
+          for (const pivot of pivots) {
+            await stageOutboxMutation(
+              'bookmark_tags',
+              `${pivot.bookmark_id}:${pivot.tag_id}`,
+              'DELETE',
+              {}
+            );
+          }
 
-      await sync.stageMutation('tags', id, 'DELETE', {});
+          await stageOutboxMutation('tags', id, 'DELETE', {});
+        }
+      );
+
+      // One flush for the whole cascade, after the transaction has committed.
+      flushOutboxIfOnline();
 
       tags.value = tags.value.filter((tag) => tag.id !== id);
       const remaining = { ...usage.value };

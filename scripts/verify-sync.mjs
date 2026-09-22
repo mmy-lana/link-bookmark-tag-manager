@@ -17,6 +17,11 @@
  *    ordered, page-sized windows and merged without truncation.
  *  - **Guest migration (DATA-03)**: `reassignAnonymousUserId()` re-owns every
  *    guest-mode row and queued payload, and leaves other tenants alone.
+ *  - **Clock skew (DATA-05)**: an empty delta never advances the watermark, so a
+ *    client clock running ahead of the server cannot lock the device out of rows
+ *    the server has already committed.
+ *  - **Serialization (RACE-01)**: the guest migration waits for an in-flight
+ *    flush instead of rewriting payloads underneath it.
  *  - **Error hygiene (CODE-01)**: driver messages quoting schema internals are
  *    replaced before they are rendered or stored in the outbox.
  */
@@ -594,6 +599,160 @@ check(
 forcedError = 'permission denied';
 await sync.pullRemoteChanges();
 check('pull failures are surfaced, not thrown', sync.syncError.value === 'permission denied');
+
+/* -------------------------------------------------------------------------- */
+/* DATA-05: clock skew must not lock the device out of the delta              */
+/* -------------------------------------------------------------------------- */
+
+// The watermark round-trips through `localStorage`, which the harness does not
+// provide. A minimal shim makes the persisted watermark observable, so the
+// lockout can be reproduced end to end rather than only in memory.
+const watermarkStore = new Map();
+Object.defineProperty(globalThis, 'window', {
+  value: {
+    localStorage: {
+      getItem: (key) => (watermarkStore.has(key) ? watermarkStore.get(key) : null),
+      setItem: (key, value) => watermarkStore.set(key, String(value))
+    }
+  },
+  configurable: true
+});
+
+forcedError = null;
+
+// The server commits a row three hours ago; the client clock is an hour ahead of
+// the server's, which is exactly the condition the old code mishandled.
+const skewServerStamp = new Date(Date.now() - 10_800_000).toISOString();
+const skewMissedStamp = new Date(Date.now() - 5_400_000).toISOString();
+
+remoteRows = {
+  bookmarks: [{ ...localBookmark({ id: 'bm-skew-anchor' }), updated_at: skewServerStamp }],
+  tags: [],
+  collections: [],
+  bookmark_tags: []
+};
+
+await sync.pullRemoteChanges();
+eq('the watermark lands on the merged row', sync.lastSyncedAt.value, skewServerStamp);
+
+// An empty delta: nothing was merged, so nothing may be recorded as synced.
+// The mock does not filter on `.gt()`, so the emptiness is stated explicitly.
+remoteRows = { bookmarks: [], tags: [], collections: [], bookmark_tags: [] };
+await sync.pullRemoteChanges();
+eq('an empty delta leaves the watermark untouched', sync.lastSyncedAt.value, skewServerStamp);
+eq(
+  'an empty delta does not persist the client clock',
+  watermarkStore.get('app_last_sync_timestamp'),
+  skewServerStamp
+);
+
+// The decisive assertion: the next pull must still ask for rows newer than the
+// merged row, so a commit the client never saw is fetched instead of skipped.
+const resumeMark = requests.length;
+remoteRows = {
+  bookmarks: [{ ...localBookmark({ id: 'bm-skew-missed' }), updated_at: skewMissedStamp }],
+  tags: [],
+  collections: [],
+  bookmark_tags: []
+};
+
+await sync.pullRemoteChanges();
+const resumeGt = requests
+  .slice(resumeMark)
+  .find((request) => request.op === 'select:gt' && request.table === 'bookmarks');
+
+eq('the next pull resumes from the merged watermark', resumeGt?.value, skewServerStamp);
+check(
+  'a row committed after the last merged row is still fetched',
+  (await db.bookmarks.get('bm-skew-missed')) !== undefined
+);
+eq('the watermark advances to the newly merged row', sync.lastSyncedAt.value, skewMissedStamp);
+check(
+  'no empty delta ever pushed the watermark into the future',
+  sync.lastSyncedAt.value < new Date().toISOString()
+);
+
+// An empty delta after the shim is in place must not have written "now" either.
+const beforeFinalEmpty = sync.lastSyncedAt.value;
+remoteRows = { bookmarks: [], tags: [], collections: [], bookmark_tags: [] };
+await sync.pullRemoteChanges();
+eq('repeated empty deltas are inert', sync.lastSyncedAt.value, beforeFinalEmpty);
+
+/* -------------------------------------------------------------------------- */
+/* RACE-01: the guest migration is serialized behind an in-flight flush       */
+/* -------------------------------------------------------------------------- */
+
+const GUEST_ID = syncModule.OFFLINE_ANONYMOUS_USER_ID;
+
+// A delivery that stays in flight until the test releases it, so the migration
+// is forced to contend with a running flush instead of racing it.
+let releaseDelivery = () => {};
+const deliveryGate = new Promise((resolve) => {
+  releaseDelivery = resolve;
+});
+
+supabase.from = (table) => {
+  const query = buildQuery(table);
+  return {
+    ...query,
+    upsert: async (payload, options) => {
+      await deliveryGate;
+      return query.upsert(payload, options);
+    }
+  };
+};
+
+const raceStamp = new Date().toISOString();
+await db.bookmarks.add(localBookmark({ id: 'bm-race', user_id: GUEST_ID }));
+await db.sync_queue.add({
+  id: 'queue-race',
+  table_name: 'bookmarks',
+  record_id: 'bm-race',
+  action: 'INSERT',
+  payload: { id: 'bm-race', user_id: GUEST_ID, title: 'Race probe' },
+  created_at: raceStamp,
+  attempts: 0
+});
+
+const blockedFlush = sync.processSyncQueue();
+
+// A guest payload the running flush will skip (it is parked past the retry
+// ceiling), so it is still in the outbox when the migration gets the mutex. Its
+// owner is therefore only correct if the rewrite ran to completion.
+await db.sync_queue.add({
+  id: 'queue-race-parked',
+  table_name: 'bookmarks',
+  record_id: 'bm-race-parked',
+  action: 'INSERT',
+  payload: { id: 'bm-race-parked', user_id: GUEST_ID, title: 'Parked guest capture' },
+  created_at: new Date(Date.now() + 1_000).toISOString(),
+  attempts: MAX_RETRY_ATTEMPTS
+});
+
+let migrationSettled = false;
+const migration = syncModule.reassignAnonymousUserId('verify-user').then((count) => {
+  migrationSettled = true;
+  return count;
+});
+
+// Ample time for an unsynchronized migration to commit underneath the flush.
+await new Promise((resolve) => setTimeout(resolve, 25));
+check('the migration waits for the in-flight flush', migrationSettled === false);
+
+releaseDelivery();
+const raceMigrated = await migration;
+await blockedFlush;
+
+check('the migration completes once the flush drains', migrationSettled === true);
+check('the guest replica was re-owned after the flush', raceMigrated >= 2);
+eq('the migrated row carries the new owner', (await db.bookmarks.get('bm-race'))?.user_id, 'verify-user');
+eq(
+  'a payload still queued for delivery is re-owned too',
+  (await db.sync_queue.get('queue-race-parked'))?.payload.user_id,
+  'verify-user'
+);
+
+supabase.from = (table) => buildQuery(table);
 
 /* -------------------------------------------------------------------------- */
 

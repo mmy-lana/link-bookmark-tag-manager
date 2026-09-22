@@ -465,9 +465,17 @@ function readWatermark(row: unknown, column: string): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
-/** The narrowest of the per-table watermarks, falling back to the pull start. */
+/**
+ * The narrowest of the per-table watermarks (DATA-05).
+ *
+ * Callers only invoke this with at least one watermark, so the fallback is only
+ * reached defensively. An empty delta must never be turned into a watermark:
+ * doing so would store the client clock as "everything up to here is synced".
+ */
 function earliestWatermark(values: readonly string[], fallback: string): string {
-  let earliest = fallback;
+  if (values.length === 0) return fallback;
+
+  let earliest = values[0] ?? fallback;
 
   for (const value of values) {
     // ISO-8601 UTC strings compare chronologically, so string order is time order.
@@ -559,7 +567,7 @@ async function pullRemoteChangesInternal(): Promise<void> {
     for (const remote of bookmarksPage.rows) {
       await mergeRemoteRow('bookmarks', remote, clientTimestamp);
     }
-    watermarks.push(bookmarksPage.watermark ?? clientTimestamp);
+    if (bookmarksPage.watermark !== null) watermarks.push(bookmarksPage.watermark);
 
     const tagsPage = await fetchChangedRows<Tag>('tags', 'updated_at', lastSync);
 
@@ -571,7 +579,7 @@ async function pullRemoteChangesInternal(): Promise<void> {
     for (const remote of tagsPage.rows) {
       await mergeRemoteRow('tags', remote, clientTimestamp);
     }
-    watermarks.push(tagsPage.watermark ?? clientTimestamp);
+    if (tagsPage.watermark !== null) watermarks.push(tagsPage.watermark);
 
     const collectionsPage = await fetchChangedRows<Collection>(
       'collections',
@@ -587,7 +595,7 @@ async function pullRemoteChangesInternal(): Promise<void> {
     for (const remote of collectionsPage.rows) {
       await mergeRemoteRow('collections', remote, clientTimestamp);
     }
-    watermarks.push(collectionsPage.watermark ?? clientTimestamp);
+    if (collectionsPage.watermark !== null) watermarks.push(collectionsPage.watermark);
 
     // Junction rows are immutable, so `created_at` is the watermark column.
     const pivotsPage = await fetchChangedRows<BookmarkTagPivot>(
@@ -610,11 +618,18 @@ async function pullRemoteChangesInternal(): Promise<void> {
         last_synced_at: clientTimestamp
       });
     }
-    watermarks.push(pivotsPage.watermark ?? clientTimestamp);
+    if (pivotsPage.watermark !== null) watermarks.push(pivotsPage.watermark);
 
-    const nextWatermark = earliestWatermark(watermarks, clientTimestamp);
-    writeLastSyncTimestamp(nextWatermark);
-    lastSyncedAt.value = nextWatermark;
+    // DATA-05: the watermark only advances when this pull actually merged remote
+    // rows. Writing `clientTimestamp` for an empty delta let a client clock that
+    // runs ahead of the server's persist a future watermark, after which every
+    // row the server had already committed fell below it and was never pulled
+    // again — the device stayed silently out of sync until the clock caught up.
+    if (watermarks.length > 0) {
+      const nextWatermark = earliestWatermark(watermarks, lastSync);
+      writeLastSyncTimestamp(nextWatermark);
+      lastSyncedAt.value = nextWatermark;
+    }
     syncError.value = null;
   } catch (error: unknown) {
     syncError.value = toErrorMessage(error, 'Delta sync failed');
@@ -722,6 +737,9 @@ export async function resolveActiveUserId(): Promise<string> {
  * none, because it would leave rows the user can see but the server will never
  * accept.
  *
+ * RACE-01: the whole transaction also runs inside the sync mutex, so no outbox
+ * flush or delta pull can observe the replica while it is being re-owned.
+ *
  * @param authenticatedUserId `auth.users.id` of the freshly established session.
  * @returns How many local rows and outbox payloads were re-owned.
  */
@@ -732,71 +750,78 @@ export async function reassignAnonymousUserId(authenticatedUserId: string): Prom
   // transfer — and rewriting towards the sentinel would be a no-op anyway.
   if (target.length === 0 || target === OFFLINE_ANONYMOUS_USER_ID) return 0;
 
-  return db.transaction(
-    'rw',
-    [db.bookmarks, db.tags, db.collections, db.bookmark_tags, db.sync_queue],
-    async () => {
-      let migrated = 0;
+  // RACE-01: the re-ownership is serialized through the same mutex as the flush
+  // and the delta pull. An unsynchronized migration could commit while a flush
+  // was already delivering a payload that still carried the guest sentinel, so
+  // that entry was rejected by the RLS owner check and the local row was then
+  // rewritten to the real owner — the mutation would never be re-staged.
+  return runWithMutex(() =>
+    db.transaction(
+      'rw',
+      [db.bookmarks, db.tags, db.collections, db.bookmark_tags, db.sync_queue],
+      async () => {
+        let migrated = 0;
 
-      const guestBookmarks = await db.bookmarks
-        .where('user_id')
-        .equals(OFFLINE_ANONYMOUS_USER_ID)
-        .toArray();
-      if (guestBookmarks.length > 0) {
-        await db.bookmarks.bulkUpdate(
-          guestBookmarks.map((row) => ({ key: row.id, changes: { user_id: target } }))
-        );
-        migrated += guestBookmarks.length;
+        const guestBookmarks = await db.bookmarks
+          .where('user_id')
+          .equals(OFFLINE_ANONYMOUS_USER_ID)
+          .toArray();
+        if (guestBookmarks.length > 0) {
+          await db.bookmarks.bulkUpdate(
+            guestBookmarks.map((row) => ({ key: row.id, changes: { user_id: target } }))
+          );
+          migrated += guestBookmarks.length;
+        }
+
+        const guestTags = await db.tags.where('user_id').equals(OFFLINE_ANONYMOUS_USER_ID).toArray();
+        if (guestTags.length > 0) {
+          await db.tags.bulkUpdate(
+            guestTags.map((row) => ({ key: row.id, changes: { user_id: target } }))
+          );
+          migrated += guestTags.length;
+        }
+
+        const guestCollections = await db.collections
+          .where('user_id')
+          .equals(OFFLINE_ANONYMOUS_USER_ID)
+          .toArray();
+        if (guestCollections.length > 0) {
+          await db.collections.bulkUpdate(
+            guestCollections.map((row) => ({ key: row.id, changes: { user_id: target } }))
+          );
+          migrated += guestCollections.length;
+        }
+
+        const guestPivots = await db.bookmark_tags
+          .where('user_id')
+          .equals(OFFLINE_ANONYMOUS_USER_ID)
+          .toArray();
+        if (guestPivots.length > 0) {
+          await db.bookmark_tags.bulkUpdate(
+            guestPivots.map((row) => ({
+              key: [row.bookmark_id, row.tag_id] as [string, string],
+              changes: { user_id: target }
+            }))
+          );
+          migrated += guestPivots.length;
+        }
+
+        // Outbox payloads are opaque JSON documents, so the owner id inside them
+        // cannot be reached through an index; the rows are filtered and rewritten
+        // in place, inside this same transaction.
+        const guestMutations = await db.sync_queue
+          .filter((item) => item.payload?.user_id === OFFLINE_ANONYMOUS_USER_ID)
+          .toArray();
+
+        for (const item of guestMutations) {
+          await db.sync_queue.update(item.id, { payload: { ...item.payload, user_id: target } });
+        }
+
+        migrated += guestMutations.length;
+
+        return migrated;
       }
-
-      const guestTags = await db.tags.where('user_id').equals(OFFLINE_ANONYMOUS_USER_ID).toArray();
-      if (guestTags.length > 0) {
-        await db.tags.bulkUpdate(
-          guestTags.map((row) => ({ key: row.id, changes: { user_id: target } }))
-        );
-        migrated += guestTags.length;
-      }
-
-      const guestCollections = await db.collections
-        .where('user_id')
-        .equals(OFFLINE_ANONYMOUS_USER_ID)
-        .toArray();
-      if (guestCollections.length > 0) {
-        await db.collections.bulkUpdate(
-          guestCollections.map((row) => ({ key: row.id, changes: { user_id: target } }))
-        );
-        migrated += guestCollections.length;
-      }
-
-      const guestPivots = await db.bookmark_tags
-        .where('user_id')
-        .equals(OFFLINE_ANONYMOUS_USER_ID)
-        .toArray();
-      if (guestPivots.length > 0) {
-        await db.bookmark_tags.bulkUpdate(
-          guestPivots.map((row) => ({
-            key: [row.bookmark_id, row.tag_id] as [string, string],
-            changes: { user_id: target }
-          }))
-        );
-        migrated += guestPivots.length;
-      }
-
-      // Outbox payloads are opaque JSON documents, so the owner id inside them
-      // cannot be reached through an index; the rows are filtered and rewritten
-      // in place, inside this same transaction.
-      const guestMutations = await db.sync_queue
-        .filter((item) => item.payload?.user_id === OFFLINE_ANONYMOUS_USER_ID)
-        .toArray();
-
-      for (const item of guestMutations) {
-        await db.sync_queue.update(item.id, { payload: { ...item.payload, user_id: target } });
-      }
-
-      migrated += guestMutations.length;
-
-      return migrated;
-    }
+    )
   );
 }
 

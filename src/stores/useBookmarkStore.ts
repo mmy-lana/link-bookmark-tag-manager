@@ -291,7 +291,11 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
   /* ---------------------------------------------------------------------- */
 
   const counts = computed<BookmarkCounts>(() => {
-    const byCollection: Record<string, number> = {};
+    // CODE-02: a prototype-less map. A collection id that happens to spell
+    // `constructor`, `toString` or `__proto__` would otherwise collide with an
+    // inherited `Object.prototype` key, so the counter would read a function
+    // (or be silently swallowed) instead of the real number.
+    const byCollection: Record<string, number> = Object.create(null);
     let all = 0;
     let favorites = 0;
     let trash = 0;
@@ -640,22 +644,41 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     await tagStore.refreshUsage();
   }
 
-  /** Permanently deletes a bookmark and its tag assignments. */
+  /**
+   * Permanently deletes a bookmark and its tag assignments.
+   *
+   * DATA-06: the local removal and every outbox entry it implies are committed
+   * in one Dexie transaction. Staging the deletes afterwards meant an interrupt
+   * between the two — a closed tab, a quota error — left the remote copy of a
+   * locally vanished bookmark, and the next delta pull resurrected it.
+   */
   async function deleteForever(id: string): Promise<void> {
     isMutating.value = true;
 
     try {
       const pivots = await db.bookmark_tags.where('bookmark_id').equals(id).toArray();
 
-      await db.transaction('rw', [db.bookmarks, db.bookmark_tags], async () => {
-        await db.bookmark_tags.where('bookmark_id').equals(id).delete();
-        await db.bookmarks.delete(id);
-      });
+      await db.transaction(
+        'rw',
+        [db.bookmarks, db.bookmark_tags, db.sync_queue],
+        async () => {
+          await db.bookmark_tags.where('bookmark_id').equals(id).delete();
+          await db.bookmarks.delete(id);
 
-      for (const pivot of pivots) {
-        await sync.stageMutation('bookmark_tags', `${pivot.bookmark_id}:${pivot.tag_id}`, 'DELETE', {});
-      }
-      await sync.stageMutation('bookmarks', id, 'DELETE', {});
+          for (const pivot of pivots) {
+            await stageOutboxMutation(
+              'bookmark_tags',
+              `${pivot.bookmark_id}:${pivot.tag_id}`,
+              'DELETE',
+              {}
+            );
+          }
+          await stageOutboxMutation('bookmarks', id, 'DELETE', {});
+        }
+      );
+
+      // One flush for the whole removal, after the transaction has committed.
+      flushOutboxIfOnline();
 
       bookmarks.value = bookmarks.value.filter((bookmark) => bookmark.id !== id);
       selectedIds.value.delete(id);
@@ -1014,23 +1037,57 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
   /**
    * Deletes a collection: its bookmarks become unsorted, its sub-collections are
    * re-parented to the root, and the removal is queued for the server.
+   *
+   * PERF-02 / DATA-06: the whole cascade is planned first and committed as one
+   * Dexie transaction with one outbox flush. Routing each row through
+   * `applyBookmarkPatch` / `applyCollectionPatch` previously opened a
+   * transaction *and* a network flush per affected row, and reloaded the stream
+   * once per row; an interrupt midway left a child collection pointing at a
+   * parent that no longer existed.
    */
   async function deleteCollection(id: string): Promise<void> {
     isMutating.value = true;
 
     try {
       const affected = bookmarks.value.filter((bookmark) => bookmark.collection_id === id);
-      for (const bookmark of affected) {
-        await applyBookmarkPatch(bookmark.id, { collection_id: null });
-      }
-
       const children = collections.value.filter((collection) => collection.parent_id === id);
-      for (const child of children) {
-        await applyCollectionPatch(child.id, { parent_id: null });
-      }
+      const now = new Date().toISOString();
 
-      await db.collections.delete(id);
-      await sync.stageMutation('collections', id, 'DELETE', {});
+      await db.transaction(
+        'rw',
+        [db.bookmarks, db.collections, db.sync_queue],
+        async () => {
+          for (const bookmark of affected) {
+            await db.bookmarks.update(bookmark.id, {
+              collection_id: null,
+              updated_at: now,
+              sync_status: 'pending_update'
+            });
+            await stageOutboxMutation('bookmarks', bookmark.id, 'UPDATE', {
+              collection_id: null,
+              updated_at: now
+            });
+          }
+
+          for (const child of children) {
+            await db.collections.update(child.id, {
+              parent_id: null,
+              updated_at: now,
+              sync_status: 'pending_update'
+            });
+            await stageOutboxMutation('collections', child.id, 'UPDATE', {
+              parent_id: null,
+              updated_at: now
+            });
+          }
+
+          await db.collections.delete(id);
+          await stageOutboxMutation('collections', id, 'DELETE', {});
+        }
+      );
+
+      // One flush for the whole cascade, after the transaction has committed.
+      flushOutboxIfOnline();
 
       collections.value = collections.value.filter((collection) => collection.id !== id);
       await loadBookmarks();

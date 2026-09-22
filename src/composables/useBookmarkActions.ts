@@ -82,6 +82,29 @@ export function isBookmarkActionId(value: string): value is BookmarkActionId {
 const SAFE_NAVIGATION_PROTOCOLS: readonly string[] = ['http:', 'https:'];
 
 /**
+ * Sanitizes URLs bound to anchor hrefs in templates (SEC-05).
+ *
+ * SEC-03 validates the URL at the point of `window.open()`, but every layout
+ * also renders a plain `<a href>` that the browser navigates on its own. A
+ * stored `javascript:` URL in that binding executes in this origin's context on
+ * click, so the value bound to the attribute is validated here as well.
+ *
+ * @returns The validated URL, or `#` (an inert same-document target) when the
+ * value is unparseable or uses any protocol other than `http(s)`.
+ */
+export function resolveSafeHref(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (SAFE_NAVIGATION_PROTOCOLS.includes(parsed.protocol)) {
+      return parsed.toString();
+    }
+  } catch {
+    // Unparseable URL
+  }
+  return '#';
+}
+
+/**
  * Opens a bookmark in a new tab without leaking the opener reference.
  *
  * SEC-03: the URL is re-validated at the point of navigation instead of being

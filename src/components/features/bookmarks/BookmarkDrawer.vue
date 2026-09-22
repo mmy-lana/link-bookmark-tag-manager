@@ -32,6 +32,7 @@ import { useBookmarkStore } from '@/stores/useBookmarkStore';
 import { useTagStore, InvalidTagNameError } from '@/stores/useTagStore';
 import { useFocusTrap } from '@/composables/useFocusTrap';
 import { toastError, toastSuccess } from '@/composables/useToast';
+import { resolveSafeHref } from '@/composables/useBookmarkActions';
 import type { BookmarkWithDetails } from '@/types/bookmark';
 import type { DropdownAction } from '@/types/ui';
 
@@ -432,7 +433,7 @@ const formattedUpdated = computed<string>(() =>
             <div class="flex items-center gap-2">
               <FaviconImage :src="props.bookmark.favicon_url" :domain="props.bookmark.domain" size="md" />
               <a
-                :href="props.bookmark.url"
+                :href="resolveSafeHref(props.bookmark.url)"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="flex-1 min-w-0 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/50 text-xs text-blue-600 dark:text-blue-400 hover:underline"
@@ -489,6 +490,7 @@ const formattedUpdated = computed<string>(() =>
               id="drawer-note"
               v-model="draftNote"
               rows="3"
+              maxlength="2000"
               placeholder="Why did you save this? Key takeaways, quotes, next steps…"
               class="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
             />

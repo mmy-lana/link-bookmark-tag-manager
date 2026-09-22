@@ -275,9 +275,8 @@ const BulkActionBar = await load('/src/components/compound/BulkActionBar.vue');
 const BookmarkGridCard = await load('/src/components/features/bookmarks/BookmarkGridCard.vue');
 const BookmarkListRow = await load('/src/components/features/bookmarks/BookmarkListRow.vue');
 const BookmarkHeadline = await load('/src/components/features/bookmarks/BookmarkHeadline.vue');
-const { buildBookmarkActionItems, isBookmarkActionId, openBookmarkInNewTab } = await server.ssrLoadModule(
-  '/src/composables/useBookmarkActions.ts'
-);
+const { buildBookmarkActionItems, isBookmarkActionId, openBookmarkInNewTab, resolveSafeHref } =
+  await server.ssrLoadModule('/src/composables/useBookmarkActions.ts');
 
 /** Builds a complete BookmarkWithDetails fixture with overridable fields. */
 function bookmark(overrides = {}) {
@@ -937,6 +936,64 @@ eq('every blocked navigation is logged', securityWarnings.length, 5);
 console.warn = realWarn;
 if (realWindow) Object.defineProperty(globalThis, 'window', realWindow);
 else delete globalThis.window;
+
+/* ------------------ SEC-05: anchor href protocol validation --------------- */
+
+// SEC-03 guards `window.open()`; the layouts also render plain `<a href>`
+// bindings that the browser navigates on its own, so the bound value is
+// validated too. A stored `javascript:` URL there executes in this origin.
+eq('https hrefs pass through validated', resolveSafeHref('https://github.com/vuejs/core'), 'https://github.com/vuejs/core');
+eq('http hrefs pass through validated', resolveSafeHref('http://example.com/a'), 'http://example.com/a');
+check('a stored javascript: URL is neutralized', resolveSafeHref('javascript:alert(1)') === '#');
+check(
+  'a stored mixed-case javascript: URL is neutralized',
+  resolveSafeHref('JaVaScRiPt:alert(1)') === '#'
+);
+check('a stored data: URL is neutralized', resolveSafeHref('data:text/html;base64,PHNjcmlwdD4=') === '#');
+check('a stored vbscript: URL is neutralized', resolveSafeHref('vbscript:msgbox(1)') === '#');
+check('a stored file: URL is neutralized', resolveSafeHref('file:///etc/passwd') === '#');
+check('an unparseable stored URL is neutralized', resolveSafeHref('not a url') === '#');
+check('an empty stored URL is neutralized', resolveSafeHref('') === '#');
+check(
+  'the neutralized target cannot navigate away',
+  resolveSafeHref('javascript:alert(1)').startsWith('#')
+);
+
+// Source contract: no layout may bind a raw stored URL to href again.
+for (const [label, path] of [
+  ['grid card', 'src/components/features/bookmarks/BookmarkGridCard.vue'],
+  ['list row', 'src/components/features/bookmarks/BookmarkListRow.vue'],
+  ['headline', 'src/components/features/bookmarks/BookmarkHeadline.vue'],
+  ['drawer', 'src/components/features/bookmarks/BookmarkDrawer.vue']
+]) {
+  const source = readFileSync(path, 'utf8');
+  check(
+    `source: the ${label} binds a validated href (SEC-05)`,
+    source.includes('resolveSafeHref(props.bookmark.url)') &&
+      !source.includes(':href="props.bookmark.url"')
+  );
+}
+
+/**
+ * The rendered contract, not just the helper: a bookmark carrying a
+ * `javascript:` URL must not reach the DOM as a live navigation target.
+ */
+const hostile = bookmark({ url: 'javascript:alert(1)' });
+for (const [label, component] of [
+  ['grid card', BookmarkGridCard],
+  ['list row', BookmarkListRow],
+  ['headline', BookmarkHeadline]
+]) {
+  const html = await render(component, { bookmark: hostile, isSelected: false });
+  check(`the ${label} never binds a javascript: href`, !html.includes('href="javascript:'));
+  check(`the ${label} falls back to an inert href`, html.includes('href="#"'));
+}
+
+const safeHtml = await render(BookmarkGridCard, { bookmark: bookmark(), isSelected: false });
+check(
+  'a safe bookmark still renders its real target',
+  safeHtml.includes('href="https://github.com/vuejs/core"')
+);
 
 /* --------------------------------- Checkup -------------------------------- */
 

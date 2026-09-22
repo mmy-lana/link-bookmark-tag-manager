@@ -474,6 +474,128 @@ eq(
 );
 check('a bulk action clears its selection', bookmarks.selectedIds.size === 0);
 
+/* -------------------- DATA-06: deletion staging is atomic ---------------- */
+
+/**
+ * Runs `operation` with outbox staging forced to fail.
+ *
+ * This is what proves the staging happens *inside* the delete's transaction: if
+ * the outbox write were still a follow-up step, the local rows would already be
+ * gone when it failed and nothing could bring them back.
+ */
+async function withFailingOutbox(operation) {
+  const table = db.sync_queue;
+  table.add = () => Promise.reject(new Error('outbox unavailable (simulated)'));
+
+  let thrown = null;
+  try {
+    await operation();
+  } catch (error) {
+    thrown = error;
+  } finally {
+    delete table.add;
+  }
+
+  return thrown;
+}
+
+/** Captures a throwaway bookmark owned by `collectionId`, tagged with `tagIds`. */
+async function captureProbe(label, collectionId, tagIds) {
+  return bookmarks.addBookmark({
+    url: `https://example.com/${label}`,
+    title: `Probe ${label}`,
+    description: '',
+    domain: 'example.com',
+    favicon_url: null,
+    cover_image_url: null,
+    collection_id: collectionId,
+    tag_ids: tagIds
+  });
+}
+
+const deleteTag = await tags.createTag('delete-probe');
+const deleteProbeId = await captureProbe('delete-probe', null, [deleteTag.id]);
+
+await bookmarks.deleteForever(deleteProbeId);
+check('permanently deleted rows are gone from Dexie', (await db.bookmarks.get(deleteProbeId)) === undefined);
+eq('its assignments are purged', await pivotIdsFor(deleteProbeId), []);
+const deleteProbeOutbox = await db.sync_queue.toArray();
+check(
+  'the bookmark delete and its assignment deletes are staged together',
+  deleteProbeOutbox.some(
+    (item) =>
+      item.table_name === 'bookmarks' &&
+      item.record_id === deleteProbeId &&
+      item.action === 'DELETE'
+  ) &&
+    deleteProbeOutbox.some(
+      (item) =>
+        item.table_name === 'bookmark_tags' &&
+        item.record_id.startsWith(`${deleteProbeId}:`) &&
+        item.action === 'DELETE'
+    )
+);
+
+// Failure path: a staging failure must roll the local removal back.
+const rollbackId = await captureProbe('rollback', null, [deleteTag.id]);
+const deleteFailure = await withFailingOutbox(() => bookmarks.deleteForever(rollbackId));
+check('a failed delete staging surfaces the failure', deleteFailure !== null);
+check('the bookmark survives a failed staging', (await db.bookmarks.get(rollbackId)) !== undefined);
+eq('its assignments survive too', await pivotIdsFor(rollbackId), [deleteTag.id]);
+
+const rollbackTag = await tags.createTag('rollback-tag');
+await bookmarks.setBookmarkTags(rollbackId, [deleteTag.id, rollbackTag.id]);
+const tagFailure = await withFailingOutbox(() => tags.deleteTag(rollbackTag.id));
+check('a failed tag staging surfaces the failure', tagFailure !== null);
+check('the tag survives a failed staging', (await db.tags.get(rollbackTag.id)) !== undefined);
+check(
+  'its associations survive too',
+  (await db.bookmark_tags.toArray()).some((pivot) => pivot.tag_id === rollbackTag.id)
+);
+
+const rollbackCollection = await bookmarks.createCollection('Rollback probe');
+const rollbackChild = await bookmarks.createCollection('Rollback child', rollbackCollection.id);
+await bookmarks.updateBookmark(rollbackId, { collection_id: rollbackCollection.id });
+
+const collectionFailure = await withFailingOutbox(() => bookmarks.deleteCollection(rollbackCollection.id));
+check('a failed collection staging surfaces the failure', collectionFailure !== null);
+check(
+  'the collection survives a failed staging',
+  (await db.collections.get(rollbackCollection.id)) !== undefined
+);
+const survivor = await db.bookmarks.get(rollbackId);
+check('its bookmarks keep their collection', survivor?.collection_id === rollbackCollection.id);
+const childSurvivor = await db.collections.get(rollbackChild.id);
+check('its child collections keep their parent', childSurvivor?.parent_id === rollbackCollection.id);
+
+/* --------------------- CODE-02: prototype-safe counters ------------------ */
+
+// Collection ids are client-minted UUIDs today, but the counter is keyed by
+// whatever the replica holds. A stored id spelling an `Object.prototype` member
+// must still count as data instead of colliding with an inherited key.
+const protoId = await captureProbe('proto-key', '__proto__', []);
+const ctorId = await captureProbe('ctor-key', 'constructor', []);
+await bookmarks.loadBookmarks();
+
+check(
+  'collection counters are prototype-less',
+  Object.getPrototypeOf(bookmarks.counts.byCollection) === null
+);
+eq('a __proto__ collection id is counted', bookmarks.counts.byCollection['__proto__'], 1);
+eq('a constructor collection id is counted', bookmarks.counts.byCollection['constructor'], 1);
+check(
+  'the counter is a number, not an inherited member',
+  typeof bookmarks.counts.byCollection['constructor'] === 'number'
+);
+eq(
+  'the unsorted counter is unaffected',
+  bookmarks.counts.unsorted,
+  (await db.bookmarks.toArray()).filter((row) => row.collection_id === null && !row.is_trash && !row.is_archived).length
+);
+
+await db.bookmarks.bulkDelete([protoId, ctorId]);
+await bookmarks.loadBookmarks();
+
 /* --------------------------- Identifier generation ----------------------- */
 
 const { createUuid } = await server.ssrLoadModule('/src/utils/id.ts');
