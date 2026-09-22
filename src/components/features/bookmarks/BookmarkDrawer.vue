@@ -64,6 +64,9 @@ const draftNote = ref<string>('');
 const draftCollectionId = ref<string | null>(null);
 const draftTagIds = ref<string[]>([]);
 
+/** True once the stored cover preview failed to load; hides the frame. */
+const coverFailed = ref<boolean>(false);
+
 /** True once the user asked to close while the draft differs from the record. */
 const isDiscardPending = ref<boolean>(false);
 const isSaving = ref<boolean>(false);
@@ -115,6 +118,19 @@ watch(
   (open) => {
     if (!open) isDiscardPending.value = false;
   }
+);
+
+/**
+ * UI-02: a dead preview URL must not leave a broken image in the drawer. The
+ * flag resets per bookmark, so opening another record retries its own cover
+ * instead of inheriting the failure.
+ */
+watch(
+  () => props.bookmark?.id ?? null,
+  () => {
+    coverFailed.value = false;
+  },
+  { immediate: true }
 );
 
 /* ------------------------------ Focus handling ---------------------------- */
@@ -394,7 +410,7 @@ const formattedUpdated = computed<string>(() =>
         <!-- Body -->
         <div v-if="props.bookmark" class="flex-1 overflow-y-auto p-4 space-y-5">
           <div
-            v-if="props.bookmark.cover_image_url"
+            v-if="props.bookmark.cover_image_url && !coverFailed"
             class="w-full aspect-video rounded-lg overflow-hidden bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700"
           >
             <img
@@ -404,6 +420,7 @@ const formattedUpdated = computed<string>(() =>
               decoding="async"
               referrerpolicy="no-referrer"
               class="w-full h-full object-cover"
+              @error="coverFailed = true"
             />
           </div>
 
