@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "verify:ui": "node scripts/verify-ui.mjs"
   },
   "dependencies": {
     "@lucide/vue": "^1.47.0",
