@@ -94,7 +94,7 @@ const UiDropdown = await load('/src/components/ui/UiDropdown.vue');
 const UiSkeleton = await load('/src/components/ui/UiSkeleton.vue');
 const UiToast = await load('/src/components/ui/UiToast.vue');
 const { pushToast, clearToasts } = await server.ssrLoadModule('/src/composables/useToast.ts');
-const { validateUrl, inspectUrl } = await server.ssrLoadModule(
+const { validateUrl, inspectUrl, isPrivateOrInternalHost } = await server.ssrLoadModule(
   '/src/composables/useMetadataScraper.ts'
 );
 
@@ -275,7 +275,7 @@ const BulkActionBar = await load('/src/components/compound/BulkActionBar.vue');
 const BookmarkGridCard = await load('/src/components/features/bookmarks/BookmarkGridCard.vue');
 const BookmarkListRow = await load('/src/components/features/bookmarks/BookmarkListRow.vue');
 const BookmarkHeadline = await load('/src/components/features/bookmarks/BookmarkHeadline.vue');
-const { buildBookmarkActionItems, isBookmarkActionId } = await server.ssrLoadModule(
+const { buildBookmarkActionItems, isBookmarkActionId, openBookmarkInNewTab } = await server.ssrLoadModule(
   '/src/composables/useBookmarkActions.ts'
 );
 
@@ -603,6 +603,25 @@ check('entry backing off is not ready', syncModule.isReadyForRetry({ attempts: 1
 check('retry ceiling is five attempts', syncModule.MAX_RETRY_ATTEMPTS === 5);
 check('unconfigured supabase is detected', syncModule.isSupabaseConfigured === false);
 check('guest mode uses a stable owner id', syncModule.OFFLINE_ANONYMOUS_USER_ID === 'offline-anonymous-user');
+check('the delta pull declares its page size', syncModule.PAGE_SIZE === 500);
+
+/* ------------------------ Remote error hygiene (CODE-01) ------------------ */
+
+const sanitize = syncModule.sanitizeRemoteError;
+check('transport failures are surfaced verbatim', sanitize('connection refused') === 'connection refused');
+check(
+  'schema names never reach the UI',
+  !sanitize('permission denied for table bookmarks').includes('bookmarks') &&
+    !sanitize('relation "public.bookmarks" does not exist').includes('bookmarks')
+);
+check(
+  'RLS policy names never reach the UI',
+  !sanitize('new row violates row-level security policy for table "bookmarks"').includes('policy')
+);
+check(
+  'sanitized failures stay actionable',
+  sanitize('permission denied for table bookmarks').toLowerCase().includes('server rejected')
+);
 
 /* ------------------------------ Tag colouring ---------------------------- */
 
@@ -715,6 +734,37 @@ check('source: mobile sheet declares a dialog role', dashboardSource.includes('a
 check('source: inspection drawer is mounted', dashboardSource.includes('<BookmarkDrawer'));
 check('source: capture modal is mounted', dashboardSource.includes('<UrlAddModal'));
 check('source: batch tag modal is mounted', dashboardSource.includes('title="Tag selection"'));
+check(
+  'source: stream padding no longer toggles with the bottom bar (UI-01)',
+  dashboardSource.includes('pb-24 lg:pb-6') &&
+    !dashboardSource.includes("isBottomNavVisible ? 'pb-24' : 'pb-6'")
+);
+
+/* ------------------ Phase 3 remediation source contracts ------------------ */
+
+const drawerSource = readFileSync('src/components/features/bookmarks/BookmarkDrawer.vue', 'utf8');
+check('source: failed cover previews hide their frame (UI-02)', drawerSource.includes('@error="coverFailed = true"'));
+check(
+  'source: the cover failure flag is reactive and hides the container',
+  drawerSource.includes('const coverFailed = ref<boolean>(false)') &&
+    drawerSource.includes('props.bookmark.cover_image_url && !coverFailed')
+);
+
+const tagSelectorSource = readFileSync('src/components/compound/TagSelector.vue', 'utf8');
+check(
+  'source: tag options react to pointer events, not mouse events (UI-03)',
+  tagSelectorSource.includes('@pointerdown.prevent') && !tagSelectorSource.includes('@mousedown.prevent')
+);
+
+const authSource = readFileSync('src/views/AuthView.vue', 'utf8');
+check(
+  'source: sign-out purges the replica unconditionally (SEC-04)',
+  authSource.includes('syncStore.dispose();') && authSource.includes('await resetLocalDatabase();')
+);
+check(
+  'source: sign-in re-owns guest records before syncing (DATA-03)',
+  authSource.includes('reassignAnonymousRecords(data.session.user.id)')
+);
 
 /* ------------------------------ Empty states (P5.07) --------------------- */
 
@@ -765,6 +815,128 @@ check('inspectUrl works without a DOM', offlineInspect.domain === 'example.com')
 check('inspectUrl falls back to a derived title', offlineInspect.title === 'Example.com');
 check('inspectUrl always yields a favicon', offlineInspect.favicon_url.includes('google.com/s2/favicons'));
 check('validateUrl is callable during SSR', validateUrl('https://a.com').ok === true);
+
+/* --------------------------- SEC-01: SSRF guard --------------------------- */
+
+check(
+  'loopback names are internal',
+  isPrivateOrInternalHost('localhost') &&
+    isPrivateOrInternalHost('api.localhost') &&
+    isPrivateOrInternalHost('127.0.0.1') &&
+    isPrivateOrInternalHost('127.9.9.9')
+);
+check(
+  'IPv6 loopback and link-local are internal',
+  isPrivateOrInternalHost('[::1]') &&
+    isPrivateOrInternalHost('::1') &&
+    isPrivateOrInternalHost('fe80::1') &&
+    // Both the raw dotted form and the hex form the URL parser normalizes to.
+    isPrivateOrInternalHost('[::ffff:127.0.0.1]') &&
+    isPrivateOrInternalHost(new URL('http://[::ffff:127.0.0.1]/').hostname) &&
+    isPrivateOrInternalHost('fd00::1')
+);
+check(
+  'RFC 1918 ranges are internal',
+  ['10.0.0.5', '172.16.0.1', '172.31.255.254', '192.168.1.10'].every(isPrivateOrInternalHost)
+);
+check(
+  'link-local and cloud metadata ranges are internal',
+  isPrivateOrInternalHost('169.254.169.254') && isPrivateOrInternalHost('169.254.0.1')
+);
+check(
+  'unspecified, broadcast and multicast addresses are internal',
+  isPrivateOrInternalHost('0.0.0.0') &&
+    isPrivateOrInternalHost('255.255.255.255') &&
+    isPrivateOrInternalHost('224.0.0.1')
+);
+check(
+  'dotless intranet names are internal',
+  isPrivateOrInternalHost('intranet') && isPrivateOrInternalHost('nas') && isPrivateOrInternalHost('')
+);
+check(
+  'public FQDNs and adjacent ranges stay external',
+  ![
+    'example.com',
+    'api.microlink.io',
+    'github.com',
+    '172.32.0.1',
+    '11.0.0.1',
+    '192.169.0.1',
+    '169.253.0.1',
+    '8.8.8.8'
+  ].some(isPrivateOrInternalHost)
+);
+
+// The guard is only meaningful if the network path still exists: go online and
+// record every outbound request the scraper makes.
+const scraperNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+Object.defineProperty(globalThis, 'navigator', { value: { onLine: true }, configurable: true });
+
+const scrapedUrls = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url) => {
+  scrapedUrls.push(String(url));
+  return { ok: false, status: 503, json: async () => ({}) };
+};
+
+const metadataProbe = await inspectUrl('http://169.254.169.254/latest/meta-data/iam/security-credentials/');
+eq('metadata endpoints are never handed to the scraper', scrapedUrls.length, 0);
+check('the metadata host still yields a usable bookmark', metadataProbe.domain === '169.254.169.254');
+check('the metadata host gets a derived favicon', metadataProbe.favicon_url.includes('google.com/s2/favicons'));
+
+await inspectUrl('http://192.168.1.10/admin');
+eq('intranet hosts are never handed to the scraper', scrapedUrls.length, 0);
+
+await inspectUrl('http://localhost:3000/dashboard');
+eq('loopback hosts are never handed to the scraper', scrapedUrls.length, 0);
+
+const publicProbe = await inspectUrl('https://example.com/article');
+eq('public hosts still reach the scraper', scrapedUrls.length, 1);
+check(
+  'the scraper request carries the public URL',
+  scrapedUrls[0].includes(encodeURIComponent('https://example.com/article')),
+  scrapedUrls[0]
+);
+check('a public host still reports its domain', publicProbe.domain === 'example.com');
+
+globalThis.fetch = realFetch;
+if (scraperNavigator) Object.defineProperty(globalThis, 'navigator', scraperNavigator);
+else delete globalThis.navigator;
+
+/* --------------------- SEC-03: navigation protocol guard ------------------ */
+
+const openedUrls = [];
+const realWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+Object.defineProperty(globalThis, 'window', {
+  value: {
+    open: (url, target, features) => {
+      openedUrls.push({ url, target, features });
+      return null;
+    }
+  },
+  configurable: true
+});
+
+const realWarn = console.warn;
+const securityWarnings = [];
+console.warn = (...args) => securityWarnings.push(args.join(' '));
+
+check('safe https links open in a new tab', openBookmarkInNewTab('https://github.com/vuejs/core') === true);
+check('safe http links open in a new tab', openBookmarkInNewTab('http://example.com/a') === true);
+check('opened links keep the opener isolated', openedUrls[0]?.features === 'noopener,noreferrer');
+eq('only safe links reach window.open', openedUrls.length, 2);
+
+check('javascript: URLs are blocked', openBookmarkInNewTab('javascript:alert(1)') === false);
+check('data: URLs are blocked', openBookmarkInNewTab('data:text/html;base64,PHNjcmlwdD4=') === false);
+check('vbscript: URLs are blocked', openBookmarkInNewTab('vbscript:msgbox(1)') === false);
+check('file: URLs are blocked', openBookmarkInNewTab('file:///etc/passwd') === false);
+check('unparseable URLs are blocked', openBookmarkInNewTab('not a url') === false);
+eq('blocked navigations never reach window.open', openedUrls.length, 2);
+eq('every blocked navigation is logged', securityWarnings.length, 5);
+
+console.warn = realWarn;
+if (realWindow) Object.defineProperty(globalThis, 'window', realWindow);
+else delete globalThis.window;
 
 /* --------------------------------- Checkup -------------------------------- */
 

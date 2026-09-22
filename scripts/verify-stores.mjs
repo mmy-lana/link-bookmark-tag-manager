@@ -424,6 +424,56 @@ const persisted = await db.bookmarks.get(firstId);
 check('persisted rows carry replication metadata', typeof persisted.sync_status === 'string');
 check('pending rows have no sync timestamp yet', persisted.last_synced_at === null);
 
+/* ---------------------- Atomic capture and batching (DATA-04) ------------ */
+
+const atomicId = await bookmarks.addBookmark({
+  url: 'https://example.com/atomic',
+  title: 'Atomic capture',
+  description: '',
+  domain: 'example.com',
+  favicon_url: null,
+  cover_image_url: null,
+  collection_id: null,
+  // A repeated tag id would collide on the composite pivot key.
+  tag_ids: [vueTag.id, vueTag.id, vueTag.id]
+});
+
+eq('repeated tag ids collapse into one assignment', await pivotIdsFor(atomicId), [vueTag.id].sort());
+
+const atomicQueue = await outboxFor(atomicId);
+eq(
+  'a capture stages exactly one bookmark insert',
+  atomicQueue.filter((item) => item.table_name === 'bookmarks' && item.action === 'INSERT').length,
+  1
+);
+// Pivot entries are keyed `bookmarkId:tagId`, so they are matched by prefix.
+const atomicPivotInserts = (await db.sync_queue.toArray()).filter(
+  (item) =>
+    item.table_name === 'bookmark_tags' &&
+    item.action === 'INSERT' &&
+    item.record_id.startsWith(`${atomicId}:`)
+);
+eq('a capture stages exactly one insert per distinct tag', atomicPivotInserts.length, 1);
+check(
+  'the bookmark row and its assignments are committed together',
+  (await db.bookmarks.get(atomicId)) !== undefined && (await pivotIdsFor(atomicId)).length === 1
+);
+
+bookmarks.setScope({ kind: 'all' });
+bookmarks.selectAllVisible();
+const bulkTargets = bookmarks.selectedIds.size;
+const queueBeforeBulk = await db.sync_queue.count();
+await bookmarks.bulkFavorite();
+const queueAfterBulk = await db.sync_queue.count();
+
+check('a bulk action covers the whole selection', bulkTargets >= 2, String(bulkTargets));
+eq(
+  'a bulk action stages exactly one mutation per bookmark',
+  queueAfterBulk - queueBeforeBulk,
+  bulkTargets
+);
+check('a bulk action clears its selection', bookmarks.selectedIds.size === 0);
+
 /* --------------------------- Identifier generation ----------------------- */
 
 const { createUuid } = await server.ssrLoadModule('/src/utils/id.ts');

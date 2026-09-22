@@ -13,6 +13,12 @@
  *    `retryFailedMutations()` revives them.
  *  - **Delta pull**: remote rows are merged locally, last-write-wins keeps a newer
  *    or still-dirty local row, and the watermark advances.
+ *  - **Pagination (DATA-02)**: a delta larger than `PAGE_SIZE` is fetched in
+ *    ordered, page-sized windows and merged without truncation.
+ *  - **Guest migration (DATA-03)**: `reassignAnonymousUserId()` re-owns every
+ *    guest-mode row and queued payload, and leaves other tenants alone.
+ *  - **Error hygiene (CODE-01)**: driver messages quoting schema internals are
+ *    replaced before they are rendered or stored in the outbox.
  */
 import { createServer } from 'vite';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
@@ -361,6 +367,228 @@ const dirtyRow = await db.bookmarks.get('bm-1');
 eq('unsynced local edits are never overwritten by a pull', dirtyRow.title, 'Locally edited');
 
 check('pull advances the sync watermark', typeof sync.lastSyncedAt.value === 'string');
+
+/* -------------------------------------------------------------------------- */
+/* DATA-02: paginated delta pull                                              */
+/* -------------------------------------------------------------------------- */
+
+check('the delta pull declares a 500-row page size', syncModule.PAGE_SIZE === 500);
+
+// Two full pages plus a short one: the previous unbounded select would have
+// returned only whatever single response the backend was willing to send.
+const pagedTotal = syncModule.PAGE_SIZE * 2 + 137;
+const pagedRows = Array.from({ length: pagedTotal }, (_, index) => ({
+  ...remoteNewerBase(`bm-paged-${index}`),
+  updated_at: new Date(Date.now() + 10_000 + index).toISOString()
+}));
+
+forcedError = null;
+remoteRows = { bookmarks: pagedRows, tags: [], collections: [], bookmark_tags: [] };
+
+const requestMark = requests.length;
+await sync.pullRemoteChanges();
+const pullRequests = requests.slice(requestMark);
+
+const bookmarkWindows = pullRequests
+  .filter((request) => request.op === 'select:range' && request.table === 'bookmarks')
+  .map((request) => [request.from, request.to]);
+
+eq('a large delta is fetched in page-sized windows', bookmarkWindows, [
+  [0, 499],
+  [500, 999],
+  [1000, 1499]
+]);
+check(
+  'each page is ordered by its watermark column',
+  pullRequests.some(
+    (request) =>
+      request.op === 'select:order' &&
+      request.table === 'bookmarks' &&
+      request.column === 'updated_at' &&
+      request.options?.ascending === true
+  )
+);
+check(
+  'junction rows are paged by created_at',
+  pullRequests.some(
+    (request) =>
+      request.op === 'select:order' &&
+      request.table === 'bookmark_tags' &&
+      request.column === 'created_at'
+  )
+);
+
+const pagedPulled = await db.bookmarks.bulkGet(pagedRows.map((row) => row.id));
+eq(
+  'every row of a large delta is merged locally',
+  pagedPulled.filter((row) => row !== undefined).length,
+  pagedTotal
+);
+
+// The watermark must land on the newest merged row, never on "now": storing the
+// client clock would mark rows another device commits during the pull as
+// already seen whenever the two clocks disagree.
+const olderStamp = new Date(Date.now() - 3_600_000).toISOString();
+const newestStamp = new Date(Date.now() - 1_800_000).toISOString();
+
+remoteRows = {
+  bookmarks: [
+    { ...remoteNewerBase('bm-historic-older'), updated_at: olderStamp },
+    { ...remoteNewerBase('bm-historic-newest'), updated_at: newestStamp }
+  ],
+  tags: [],
+  collections: [],
+  bookmark_tags: []
+};
+
+await sync.pullRemoteChanges();
+eq('the watermark stops at the newest merged row', sync.lastSyncedAt.value, newestStamp);
+check(
+  'the watermark never runs ahead of the merged delta',
+  sync.lastSyncedAt.value < new Date().toISOString()
+);
+check('the historic delta is merged', (await db.bookmarks.get('bm-historic-newest')) !== undefined);
+
+/* -------------------------------------------------------------------------- */
+/* DATA-03: guest-mode records are re-owned on sign-in                        */
+/* -------------------------------------------------------------------------- */
+
+const GUEST = syncModule.OFFLINE_ANONYMOUS_USER_ID;
+const guestStamp = new Date().toISOString();
+
+await db.bookmarks.add(localBookmark({ id: 'bm-guest', user_id: GUEST }));
+await db.tags.add({
+  id: 'tag-guest',
+  user_id: GUEST,
+  name: 'guest tag',
+  color: '#71717a',
+  created_at: guestStamp,
+  updated_at: guestStamp,
+  sync_status: 'pending_insert',
+  last_synced_at: null
+});
+await db.collections.add({
+  id: 'col-guest',
+  user_id: GUEST,
+  name: 'Guest folder',
+  icon: 'folder',
+  color: '#71717a',
+  parent_id: null,
+  is_system: false,
+  created_at: guestStamp,
+  updated_at: guestStamp,
+  sync_status: 'pending_insert',
+  last_synced_at: null
+});
+await db.bookmark_tags.add({
+  bookmark_id: 'bm-guest',
+  tag_id: 'tag-guest',
+  user_id: GUEST,
+  created_at: guestStamp,
+  sync_status: 'pending_insert',
+  last_synced_at: null
+});
+
+// Written straight to the outbox: `stageMutation` would flush it immediately.
+await db.sync_queue.add({
+  id: 'queue-guest',
+  table_name: 'bookmarks',
+  record_id: 'bm-guest',
+  action: 'INSERT',
+  payload: { id: 'bm-guest', user_id: GUEST, title: 'Guest capture' },
+  created_at: guestStamp,
+  attempts: 0
+});
+await db.sync_queue.add({
+  id: 'queue-other',
+  table_name: 'bookmarks',
+  record_id: 'bm-1',
+  action: 'UPDATE',
+  payload: { user_id: 'someone-else', title: 'Not mine to migrate' },
+  created_at: guestStamp,
+  attempts: 0
+});
+
+const migrated = await syncModule.reassignAnonymousUserId('verify-user');
+eq('every guest row and payload is re-owned', migrated, 5);
+
+eq('guest bookmark changes owner', (await db.bookmarks.get('bm-guest')).user_id, 'verify-user');
+eq('guest tag changes owner', (await db.tags.get('tag-guest')).user_id, 'verify-user');
+eq('guest collection changes owner', (await db.collections.get('col-guest')).user_id, 'verify-user');
+eq(
+  'guest pivot changes owner',
+  (await db.bookmark_tags.get(['bm-guest', 'tag-guest'])).user_id,
+  'verify-user'
+);
+eq(
+  'queued payload changes owner',
+  (await db.sync_queue.get('queue-guest')).payload.user_id,
+  'verify-user'
+);
+eq(
+  'another tenant payload inside the outbox is untouched',
+  (await db.sync_queue.get('queue-other')).payload.user_id,
+  'someone-else'
+);
+eq('already-owned rows are left alone', (await db.bookmarks.get('bm-1')).user_id, 'verify-user');
+
+eq('the guest sentinel is never a transfer target', await syncModule.reassignAnonymousUserId(GUEST), 0);
+eq('a blank target is rejected', await syncModule.reassignAnonymousUserId('   '), 0);
+eq('the composable exposes the migration', typeof sync.reassignAnonymousRecords, 'function');
+
+/* -------------------------------------------------------------------------- */
+/* CODE-01: remote failures are sanitized before they are shown or stored     */
+/* -------------------------------------------------------------------------- */
+
+const sanitize = syncModule.sanitizeRemoteError;
+
+eq('benign transport errors are surfaced verbatim', sanitize('connection refused'), 'connection refused');
+eq(
+  'tenant-agnostic permission errors are surfaced verbatim',
+  sanitize('permission denied'),
+  'permission denied'
+);
+check(
+  'relation names never reach the UI',
+  !sanitize('relation "public.bookmarks" does not exist').includes('bookmarks')
+);
+check(
+  'RLS policy names never reach the UI',
+  !sanitize('new row violates row-level security policy for table "bookmarks"').includes('policy')
+);
+check(
+  'constraint names never reach the UI',
+  !sanitize('duplicate key value violates unique constraint "idx_tags_user_lower_name"').includes(
+    'idx_tags'
+  )
+);
+check(
+  'table-qualified permission errors are replaced',
+  sanitize('permission denied for table bookmarks').toLowerCase().includes('server rejected')
+);
+check('very long driver dumps are replaced', !sanitize('x'.repeat(400)).includes('x'));
+
+// The sanitizer must also sit on the outbox path, not only on rendered errors.
+forcedError = 'permission denied for table bookmarks';
+await db.bookmarks.add(localBookmark({ id: 'bm-fingerprint' }));
+await db.sync_queue.add({
+  id: 'queue-fingerprint',
+  table_name: 'bookmarks',
+  record_id: 'bm-fingerprint',
+  action: 'INSERT',
+  payload: { id: 'bm-fingerprint', user_id: 'verify-user', title: 'Fingerprint probe' },
+  created_at: new Date().toISOString(),
+  attempts: 0
+});
+
+await sync.processSyncQueue();
+const fingerprintEntry = await db.sync_queue.get('queue-fingerprint');
+check('a rejected delivery is recorded', fingerprintEntry !== undefined);
+check('the recorded failure is sanitized', !fingerprintEntry.last_error.includes('bookmarks'));
+check(
+  'the recorded failure still explains itself',
+  fingerprintEntry.last_error.toLowerCase().includes('server rejected')
+);
 
 // Remote failures surface without throwing.
 forcedError = 'permission denied';
