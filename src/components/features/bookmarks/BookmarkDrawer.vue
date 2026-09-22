@@ -57,6 +57,14 @@ const tagStore = useTagStore();
 
 const panelRef = ref<HTMLElement | null>(null);
 
+/**
+ * Upper bound on a personal note, matching the `note` column contract.
+ *
+ * Declared once and shared by the textarea and the save path so the two cannot
+ * drift: a limit only in the markup is bypassed by any draft set in code.
+ */
+const MAX_NOTE_LENGTH = 2000;
+
 /* ------------------------------- Draft state ------------------------------ */
 
 const draftTitle = ref<string>('');
@@ -177,18 +185,19 @@ async function handleSave(): Promise<void> {
   try {
     const title = draftTitle.value.trim().length > 0 ? draftTitle.value.trim() : bookmark.domain;
 
-    await bookmarkStore.updateBookmark(bookmark.id, {
-      title,
-      description: draftDescription.value.trim(),
-      note: draftNote.value.trim(),
-      collection_id: draftCollectionId.value
-    });
-
-    const storedTagIds = [...bookmark.tags.map((tag) => tag.id)].sort().join('|');
-    const draftTags = [...draftTagIds.value].sort().join('|');
-    if (storedTagIds !== draftTags) {
-      await bookmarkStore.setBookmarkTags(bookmark.id, draftTagIds.value);
-    }
+    // DATA-09: metadata and tag assignments commit together, so a save can never
+    // land half-applied. `note` is clamped to the column's contract here as well
+    // as in the textarea, because a draft can also be restored programmatically.
+    await bookmarkStore.updateBookmarkAndTags(
+      bookmark.id,
+      {
+        title,
+        description: draftDescription.value.trim(),
+        note: draftNote.value.trim().slice(0, MAX_NOTE_LENGTH),
+        collection_id: draftCollectionId.value
+      },
+      draftTagIds.value
+    );
 
     toastSuccess('Bookmark updated');
     emit('saved', bookmark.id);
@@ -490,7 +499,7 @@ const formattedUpdated = computed<string>(() =>
               id="drawer-note"
               v-model="draftNote"
               rows="3"
-              maxlength="2000"
+              :maxlength="MAX_NOTE_LENGTH"
               placeholder="Why did you save this? Key takeaways, quotes, next steps…"
               class="w-full px-3 py-2 text-sm rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-500"
             />

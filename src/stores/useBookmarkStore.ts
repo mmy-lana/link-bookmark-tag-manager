@@ -147,6 +147,11 @@ export interface BookmarkStoreState {
   closeInspector: () => void;
   addBookmark: (input: NewBookmarkInput) => Promise<string>;
   updateBookmark: (id: string, patch: BookmarkMetadataPatch) => Promise<void>;
+  updateBookmarkAndTags: (
+    id: string,
+    patch: BookmarkMetadataPatch,
+    tagIds: string[]
+  ) => Promise<void>;
   setFavorite: (id: string, value: boolean) => Promise<void>;
   toggleFavorite: (id: string) => Promise<void>;
   setArchiveState: (id: string, value: boolean) => Promise<void>;
@@ -380,8 +385,17 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
   /* Navigation state                                                        */
   /* ---------------------------------------------------------------------- */
 
+  /**
+   * Changing the navigation scope invalidates the selection (CODE-03).
+   *
+   * A selection is only ever made against what the stream is showing. Keeping it
+   * across a scope change leaves ids selected that the user can no longer see,
+   * and a bulk action would then silently apply to bookmarks outside the current
+   * view.
+   */
   function setScope(scope: CollectionScope): void {
     activeScope.value = scope;
+    clearSelection();
     closeInspector();
   }
 
@@ -399,8 +413,13 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     }
   }
 
+  /**
+   * Changing the query invalidates the selection (CODE-03), for the same reason
+   * a scope change does: the filter can hide rows that are still selected.
+   */
   function setSearchQuery(query: string): void {
     searchQuery.value = query;
+    clearSelection();
   }
 
   function openInspector(id: string): void {
@@ -613,6 +632,96 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     }
   }
 
+  /**
+   * Applies metadata changes and a tag-set replacement as one unit (DATA-09).
+   *
+   * The inspection drawer edits both at once, and the previous two-call sequence
+   * (`updateBookmark` then `setBookmarkTags`) had three defects: an interrupt
+   * between the calls left the title saved and the tags not, the metadata call
+   * bumped `updated_at` while the tag diff bumped it again, and each call opened
+   * its own transaction, reloaded the whole stream and triggered its own outbox
+   * flush. Committing both in one transaction with a single flush makes the save
+   * all-or-nothing and halves the reloads.
+   */
+  async function updateBookmarkAndTags(
+    id: string,
+    patch: BookmarkMetadataPatch,
+    tagIds: string[]
+  ): Promise<void> {
+    isMutating.value = true;
+
+    try {
+      const existing = await db.bookmarks.get(id);
+      if (!existing) return;
+
+      const userId = await sync.resolveActiveUserId();
+      const now = new Date().toISOString();
+      const currentPivots = await db.bookmark_tags.where('bookmark_id').equals(id).toArray();
+      const currentIds = new Set(currentPivots.map((pivot) => pivot.tag_id));
+      const nextIds = new Set(tagIds);
+
+      const changes: Partial<LocalBookmark> = {
+        updated_at: now,
+        sync_status: 'pending_update'
+      };
+      if (patch.title !== undefined) changes.title = patch.title;
+      if (patch.description !== undefined) changes.description = patch.description;
+      if (patch.note !== undefined) changes.note = patch.note;
+      if (patch.collection_id !== undefined) changes.collection_id = patch.collection_id;
+
+      // The remote payload carries only the columns the caller actually
+      // changed, plus the shared `updated_at`, so a later merge cannot be told
+      // that untouched fields were rewritten.
+      const remotePayload = { ...patch, updated_at: now };
+
+      await db.transaction(
+        'rw',
+        [db.bookmarks, db.bookmark_tags, db.sync_queue],
+        async () => {
+          await db.bookmarks.update(id, changes);
+          await stageOutboxMutation('bookmarks', id, 'UPDATE', remotePayload);
+
+          for (const tagId of nextIds) {
+            if (currentIds.has(tagId)) continue;
+
+            const pivot: LocalBookmarkTagPivot = {
+              bookmark_id: id,
+              tag_id: tagId,
+              user_id: userId,
+              created_at: now,
+              sync_status: 'pending_insert',
+              last_synced_at: null
+            };
+
+            await db.bookmark_tags.add(pivot);
+            await stageOutboxMutation('bookmark_tags', `${id}:${tagId}`, 'INSERT', { ...pivot });
+          }
+
+          for (const tagId of currentIds) {
+            if (nextIds.has(tagId)) continue;
+
+            await db.bookmark_tags.delete([id, tagId]);
+            await stageOutboxMutation('bookmark_tags', `${id}:${tagId}`, 'DELETE', {});
+          }
+        }
+      );
+
+      // One flush for the whole save, after the transaction has committed.
+      flushOutboxIfOnline();
+
+      await loadBookmarks();
+      await tagStore.refreshUsage();
+    } catch (error: unknown) {
+      toastError(
+        'Changes not saved',
+        error instanceof Error ? error.message : 'Unable to update the bookmark.'
+      );
+      throw error;
+    } finally {
+      isMutating.value = false;
+    }
+  }
+
   async function setFavorite(id: string, value: boolean): Promise<void> {
     await applyBookmarkPatch(id, { is_favorite: value });
   }
@@ -780,7 +889,12 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     buildPlan: (targets: string[]) => BatchOperation[],
     successMessage: (count: number) => string
   ): Promise<void> {
-    const targets = [...selectedIds.value];
+    // CODE-03: a bulk action may only touch what the user can currently see.
+    // `setScope` / `setSearchQuery` already drop the selection, but the batch
+    // engine is the last line of defence: acting on an id that the stream no
+    // longer renders would change rows the user never had a chance to review.
+    const visibleSet = new Set(visibleIds.value);
+    const targets = [...selectedIds.value].filter((id) => visibleSet.has(id));
     if (targets.length === 0) return;
 
     isMutating.value = true;
@@ -1128,6 +1242,7 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     closeInspector,
     addBookmark,
     updateBookmark,
+    updateBookmarkAndTags,
     setFavorite,
     toggleFavorite,
     setArchiveState,

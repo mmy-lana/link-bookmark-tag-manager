@@ -596,6 +596,152 @@ eq(
 await db.bookmarks.bulkDelete([protoId, ctorId]);
 await bookmarks.loadBookmarks();
 
+/* ------------- DATA-09: metadata + tags commit as one unit ---------------- */
+
+// Assignment mutations are keyed `bookmarkId:tagId`, so they are matched by
+// prefix rather than through `outboxFor()`.
+async function pivotOutboxFor(bookmarkId) {
+  const items = await db.sync_queue.toArray();
+  return items.filter(
+    (item) => item.table_name === 'bookmark_tags' && item.record_id.startsWith(`${bookmarkId}:`)
+  );
+}
+
+const compositeTagA = await tags.createTag('composite-a');
+const compositeTagB = await tags.createTag('composite-b');
+const compositeId = await captureProbe('composite', null, [compositeTagA.id]);
+
+// The drawer save path: title/description/note/collection plus a tag-set
+// replacement, all in one call. The capture already staged one assignment
+// insert for `compositeTagA`, so the counts below are deltas.
+const compositeBefore = (await outboxFor(compositeId)).length;
+const pivotInsertsBefore = (await pivotOutboxFor(compositeId)).filter(
+  (item) => item.action === 'INSERT'
+).length;
+
+await bookmarks.updateBookmarkAndTags(
+  compositeId,
+  { title: 'Composite title', description: 'Composite description', note: 'note', collection_id: null },
+  [compositeTagA.id, compositeTagB.id]
+);
+
+const compositeRow = await db.bookmarks.get(compositeId);
+eq('the metadata patch is applied', compositeRow.title, 'Composite title');
+eq('the note is applied', compositeRow.note, 'note');
+eq('the added tag is attached', await pivotIdsFor(compositeId), [compositeTagA.id, compositeTagB.id].sort());
+
+const compositeQueue = await outboxFor(compositeId);
+eq(
+  'one save stages exactly one bookmark update',
+  compositeQueue.filter((item) => item.table_name === 'bookmarks' && item.action === 'UPDATE').length,
+  1
+);
+eq(
+  'one save stages exactly one insert for the added tag',
+  (await pivotOutboxFor(compositeId)).filter((item) => item.action === 'INSERT').length -
+    pivotInsertsBefore,
+  1
+);
+check(
+  'the bookmark update and the assignment insert share one timestamp',
+  compositeRow.updated_at ===
+    compositeQueue.find((item) => item.table_name === 'bookmarks' && item.action === 'UPDATE')?.payload
+      ?.updated_at
+);
+check('the save staged more than nothing', compositeQueue.length > compositeBefore);
+
+// Removing a tag in the same call stages exactly one delete.
+await bookmarks.updateBookmarkAndTags(compositeId, { title: 'Composite title 2' }, [compositeTagB.id]);
+eq('the removed tag is detached', await pivotIdsFor(compositeId), [compositeTagB.id]);
+eq(
+  'the removal staged exactly one assignment delete',
+  (await pivotOutboxFor(compositeId)).filter((item) => item.action === 'DELETE').length,
+  1
+);
+
+// Saving the same state twice must not restage the unchanged assignments.
+const assignmentMutationsBefore = (await pivotOutboxFor(compositeId)).length;
+const stableQueue = (await outboxFor(compositeId)).length;
+await bookmarks.updateBookmarkAndTags(compositeId, { title: 'Composite title 2' }, [compositeTagB.id]);
+const assignmentMutationsAfter = (await pivotOutboxFor(compositeId)).length;
+eq('an unchanged tag set stages no assignment mutations', assignmentMutationsAfter, assignmentMutationsBefore);
+check('a repeated save still records its metadata update', (await outboxFor(compositeId)).length > stableQueue);
+
+// Atomicity: a staging failure must roll back both halves of the save.
+const atomicSaveId = await captureProbe('atomic-save', null, [compositeTagA.id]);
+await bookmarks.loadBookmarks();
+const atomicTitleBefore = (await db.bookmarks.get(atomicSaveId)).title;
+
+const saveFailure = await withFailingOutbox(() =>
+  bookmarks.updateBookmarkAndTags(atomicSaveId, { title: 'Never persisted' }, [compositeTagB.id])
+);
+check('a failed composite save surfaces the failure', saveFailure !== null);
+eq(
+  'the metadata change is rolled back',
+  (await db.bookmarks.get(atomicSaveId)).title,
+  atomicTitleBefore
+);
+eq('the tag change is rolled back too', await pivotIdsFor(atomicSaveId), [compositeTagA.id]);
+
+// A save for a bookmark that no longer exists is a no-op, not an error.
+const missingSave = await bookmarks.updateBookmarkAndTags('bm-does-not-exist', { title: 'x' }, []);
+eq('saving a vanished bookmark is a no-op', missingSave, undefined);
+
+/* ---------- CODE-03: bulk operations are scoped to the visible stream ----- */
+
+// `setScope` and `setSearchQuery` drop the selection, so a bulk action cannot
+// outlive the view it was made in.
+await bookmarks.loadBookmarks();
+bookmarks.setScope({ kind: 'all' });
+bookmarks.selectAllVisible();
+check('a scope change starts from a selection', bookmarks.selectedIds.size > 0);
+bookmarks.setScope({ kind: 'favorites' });
+eq('changing the scope clears the selection', bookmarks.selectedIds.size, 0);
+
+bookmarks.setScope({ kind: 'all' });
+bookmarks.selectAllVisible();
+bookmarks.setSearchQuery('composite');
+eq('changing the query clears the selection', bookmarks.selectedIds.size, 0);
+bookmarks.setSearchQuery('');
+
+// Defence in depth: even a selection that bypasses those two guards (a stale
+// id, a programmatic toggle) cannot reach a row the stream is not rendering.
+bookmarks.setScope({ kind: 'all' });
+await bookmarks.loadBookmarks();
+const visibleProbe = await captureProbe('visible-probe', null, []);
+const hiddenProbe = await captureProbe('hidden-probe', null, []);
+await bookmarks.loadBookmarks();
+await bookmarks.setArchiveState(hiddenProbe, true);
+await bookmarks.loadBookmarks();
+
+bookmarks.setScope({ kind: 'all' });
+const visibleIdsNow = bookmarks.visibleIds;
+check('the archived probe is outside the default stream', !visibleIdsNow.includes(hiddenProbe));
+check('the live probe is inside the default stream', visibleIdsNow.includes(visibleProbe));
+
+bookmarks.toggleSelection(visibleProbe);
+bookmarks.toggleSelection(hiddenProbe);
+eq('both ids are selected', bookmarks.selectedIds.size, 2);
+
+await bookmarks.bulkFavorite();
+await bookmarks.loadBookmarks();
+check(
+  'a bulk action applies to the visible selection',
+  (await db.bookmarks.get(visibleProbe)).is_favorite === true
+);
+check(
+  'a bulk action never touches an id outside the stream',
+  (await db.bookmarks.get(hiddenProbe)).is_favorite === false
+);
+
+// Selecting nothing visible is a no-op rather than an error.
+bookmarks.setScope({ kind: 'all' });
+bookmarks.clearSelection();
+bookmarks.toggleSelection(hiddenProbe);
+const queueBeforeNoop = await db.sync_queue.count();
+await bookmarks.bulkFavorite();
+eq('an entirely hidden selection stages nothing', await db.sync_queue.count(), queueBeforeNoop);
+
 /* --------------------------- Identifier generation ----------------------- */
 
 const { createUuid } = await server.ssrLoadModule('/src/utils/id.ts');

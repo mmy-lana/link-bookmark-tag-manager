@@ -26,6 +26,18 @@ const STATUS_OPERATORS = ['favorite', 'archived', 'trash'] as const;
 type StatusOperator = (typeof STATUS_OPERATORS)[number];
 
 /**
+ * RFC 1123 hostname syntax (SEC-07).
+ *
+ * `site:` is a domain operator, so anything that is not a hostname is not a
+ * domain. Without this check a token like `site:<script>` or `site:../../etc`
+ * was stored as the domain filter and substring-matched against every row's
+ * domain, and the raw value was echoed back through the empty-state summary —
+ * an arbitrary user-controlled string travelling through the search state as if
+ * it were a hostname. Rejecting non-hostnames keeps the filter a filter.
+ */
+const RFC1123_DOMAIN = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/**
  * Splits a raw query into tokens on whitespace, preserving the original casing
  * of free terms for display while matching case-insensitively downstream.
  */
@@ -70,8 +82,12 @@ export function parseSearchQuery(query: string): ParsedSearchQuery {
 
     if (lower.startsWith('site:')) {
       const domain = token.slice(5).trim().toLowerCase();
-      if (domain) {
+      // A hostname-shaped value filters by domain; anything else degrades to a
+      // free term, exactly like an unknown `is:` value does (SEC-07).
+      if (domain && RFC1123_DOMAIN.test(domain)) {
         result.domain = domain;
+      } else if (domain) {
+        result.terms.push(lower);
       }
       continue;
     }

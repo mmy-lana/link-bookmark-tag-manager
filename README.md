@@ -27,7 +27,7 @@ outbox and delta sync.
 | `pnpm dev` | Vite dev server |
 | `pnpm build` | `vue-tsc` type check + production build |
 | `pnpm preview` | Serve the production build |
-| `pnpm verify` | build + all three verification suites (369 checks) |
+| `pnpm verify` | build + all three verification suites (584 checks) |
 | `pnpm verify:ui` | renders every component and asserts the a11y/responsive contract |
 | `pnpm verify:stores` | drives the real stores against an in-memory IndexedDB |
 | `pnpm verify:sync` | drives the outbox engine against a mocked Supabase client |
@@ -51,11 +51,25 @@ psql "$DATABASE_URL" -f supabase/migrations/0001_init.sql
 # Alternatively paste the same file into the Supabase SQL editor.
 ```
 
-`supabase/migrations/0001_init.sql` creates the four tables (`collections`,
-`bookmarks`, `tags`, `bookmark_tags`), the case-insensitive tag index, the
-`updated_at` triggers, the collection cycle guard, and the Row Level Security
-policies that restrict every row to `auth.uid() = user_id`. The script is
-re-runnable.
+`supabase/migrations/0001_init.sql` creates five tables (`collections`,
+`bookmarks`, `tags`, `bookmark_tags`, `tombstones`), the case-insensitive tag
+index, the `updated_at` triggers, the collection cycle guard, the cross-tenant
+reference guards on `bookmarks.collection_id` and `bookmark_tags`, the deletion
+tombstone triggers, and the Row Level Security policies that restrict every row
+to `auth.uid() = user_id`. The script is re-runnable.
+
+The guards and the tombstone triggers are enforced by PostgreSQL, so the JS
+suites can only assert that the SQL is present. To exercise their actual
+behavior, run the SQL suite against a database with the migration applied:
+
+```bash
+psql "$DATABASE_URL" -f supabase/tests/tenant_isolation.sql
+```
+
+It covers cross-tenant reference rejection (including that a guessed id gives
+the same error as a foreign one), tombstone recording for all four tables,
+tombstone tenant isolation, and that deleting an `auth.users` row still
+cascades. It runs in a transaction that is rolled back, so it is safe to re-run.
 
 ## Architecture
 
@@ -125,25 +139,32 @@ visible stream, `Esc` close overlays or clear the selection.
 
 ## Verification
 
-`pnpm verify` runs a type check, a production build and three suites:
+`pnpm verify` runs a type check, a production build and three suites (584 checks):
 
-- **`verify:ui` (233 checks)** — loads the real SFCs through Vite's SSR graph,
+- **`verify:ui` (320 checks)** — loads the real SFCs through Vite's SSR graph,
   renders them with `@vue/server-renderer` and asserts the accessibility and
   responsive contracts (ARIA wiring, 44px targets, safe-area padding, empty
   states, breakpoint classes, every layout).
-- **`verify:stores` (102 checks)** — boots the real Dexie schema and Pinia stores
+- **`verify:stores` (152 checks)** — boots the real Dexie schema and Pinia stores
   against `fake-indexeddb` and drives capture → tag → favourite → archive →
   trash → restore → permanent delete, batch operations, collections, search
   scopes, outbox staging, payload hygiene and the v2 migration.
-- **`verify:sync` (39 checks)** — drives the outbox engine against a mocked
+- **`verify:sync` (112 checks)** — drives the outbox engine against a mocked
   Supabase client: delivery, backoff scheduling, retry ceiling and revival,
-  last-write-wins delta pulls, and error surfacing.
+  last-write-wins delta pulls, paginated deltas, tombstone replay, and error
+  surfacing.
+
+The SQL objects (`supabase/tests/tenant_isolation.sql`) are exercised separately,
+because they need a live PostgreSQL — see *Supabase setup*.
 
 ## Known limitations
 
-- **Remote deletions** are not propagated by the delta pull: without server-side
-  tombstones a row deleted on another device cannot be distinguished from a row
-  this device has never seen. Deletions made here do reach the server.
+- **Remote deletions** are propagated through the `tombstones` table: the delete
+  triggers record every removal and the delta pull replays the ones it has not
+  seen, so a row deleted on another device disappears here too. Tombstones are
+  retained rather than purged on delivery, because the pull is a watermark query
+  and not a per-device acknowledgement — bound their retention server-side if
+  the table grows.
 - **Guest mode** writes rows owned by the literal `offline-anonymous-user` id.
   They stay on the device until you sign in; RLS then rejects rows whose
   `user_id` does not match the session, and the outbox reports the failure.

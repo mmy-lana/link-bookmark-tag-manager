@@ -534,6 +534,80 @@ async function fetchChangedRows<T>(
   return { ok: true, rows, watermark };
 }
 
+/** One remote deletion recorded by the `record_tombstone()` trigger (DATA-08). */
+interface RemoteTombstone {
+  table_name: string;
+  record_id: string;
+  deleted_at: string;
+}
+
+/**
+ * Replays remote deletions into the local replica, inside one transaction.
+ *
+ * A deletion is applied unconditionally: the remote row is gone, so any local
+ * copy — including one with a pending edit — is a ghost that would otherwise be
+ * re-uploaded and re-created on the server. Deletes win over concurrent edits.
+ */
+async function applyRemoteTombstones(tombstones: readonly RemoteTombstone[]): Promise<void> {
+  await db.transaction(
+    'rw',
+    [db.bookmarks, db.tags, db.collections, db.bookmark_tags],
+    async () => {
+      for (const item of tombstones) {
+        switch (item.table_name) {
+          case 'bookmarks':
+            // Assignments first: the remote cascade removed them with the
+            // bookmark, and orphans would keep the tag counters alive.
+            await db.bookmark_tags.where('bookmark_id').equals(item.record_id).delete();
+            await db.bookmarks.delete(item.record_id);
+            break;
+          case 'tags':
+            await db.bookmark_tags.where('tag_id').equals(item.record_id).delete();
+            await db.tags.delete(item.record_id);
+            break;
+          case 'collections':
+            await db.collections.delete(item.record_id);
+            break;
+          case 'bookmark_tags': {
+            const key = splitCompositeKey(item.record_id);
+            if (key) {
+              await db.bookmark_tags.delete([key.bookmarkId, key.tagId]);
+            }
+            break;
+          }
+          default:
+            // A tombstone for a table this client does not replicate. Ignoring
+            // it keeps a future server-side table from stalling the pull.
+            break;
+        }
+      }
+    }
+  );
+}
+
+/**
+ * Reads the deletions the server recorded since `lastSync`, oldest first.
+ *
+ * Only one page is requested: the newest tombstone actually applied becomes part
+ * of the pull watermark, so a backlog larger than `PAGE_SIZE` is drained by the
+ * following pulls rather than skipped, and replaying a tombstone is idempotent.
+ *
+ * A failure is tolerated instead of surfaced. A deployment that has not applied
+ * the tombstones migration must keep synchronizing its content, and the only
+ * consequence of a missed tombstone is that a deletion lands one pull later.
+ */
+async function fetchTombstones(lastSync: string): Promise<RemoteTombstone[]> {
+  const { data, error } = await supabase
+    .from('tombstones')
+    .select('table_name, record_id, deleted_at')
+    .gt('deleted_at', lastSync)
+    .order('deleted_at', { ascending: true })
+    .range(0, PAGE_SIZE - 1);
+
+  if (error || !Array.isArray(data)) return [];
+  return data as RemoteTombstone[];
+}
+
 /** Pulls remote changes since the stored watermark. Never throws. */
 async function pullRemoteChangesInternal(): Promise<void> {
   if (!navigator.onLine) return;
@@ -619,6 +693,23 @@ async function pullRemoteChangesInternal(): Promise<void> {
       });
     }
     if (pivotsPage.watermark !== null) watermarks.push(pivotsPage.watermark);
+
+    // DATA-08: replay the deletions the server recorded. A delta pull can only
+    // see rows that still exist, so without this a bookmark deleted on another
+    // device simply drops out of the delta and the local copy outlives it
+    // forever. This runs *after* the merges above on purpose: a row that was
+    // updated and then deleted between two pulls is present in the delta, and
+    // applying the tombstone last is what keeps the delete the winner.
+    const tombstones = await fetchTombstones(lastSync);
+
+    if (tombstones.length > 0) {
+      await applyRemoteTombstones(tombstones);
+
+      const latestTombstone = tombstones[tombstones.length - 1];
+      if (latestTombstone?.deleted_at) {
+        watermarks.push(latestTombstone.deleted_at);
+      }
+    }
 
     // DATA-05: the watermark only advances when this pull actually merged remote
     // rows. Writing `clientTimestamp` for an empty delta let a client clock that

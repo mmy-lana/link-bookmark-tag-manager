@@ -395,6 +395,101 @@ const tokenBarEmpty = await render(SearchTokenBar, {
 check('empty search bar hides the clear action', !tokenBarEmpty.includes('aria-label="Clear search"'));
 check('empty search bar shows the operator placeholder', tokenBarEmpty.includes('placeholder="Search bookmarks'));
 
+/* ------------------ PERF-03: the chip set is bounded --------------------- */
+
+// A pathological query must not turn into one removable badge per token: the
+// rendered set is capped and the remainder is reported as a counter.
+const manyTokens = Array.from({ length: 25 }, (_, index) => `term${index}`);
+const boundedBar = await render(SearchTokenBar, {
+  modelValue: manyTokens.join(' '),
+  'onUpdate:modelValue': () => {}
+});
+const renderedChips = (boundedBar.match(/aria-label="Remove filter /g) ?? []).length;
+check('the search bar caps the chips it renders', renderedChips === 8, `rendered ${renderedChips}`);
+check('the first token is rendered', boundedBar.includes('term0'));
+check('the last visible token is rendered', boundedBar.includes('term7'));
+check('tokens past the cap are not rendered', !boundedBar.includes('term8'));
+check('the overflow is reported as a counter', boundedBar.includes('+17 more'));
+
+// Exactly at the cap there is nothing to report.
+const atCapBar = await render(SearchTokenBar, {
+  modelValue: manyTokens.slice(0, 8).join(' '),
+  'onUpdate:modelValue': () => {}
+});
+check('a query at the cap renders every chip', (atCapBar.match(/aria-label="Remove filter /g) ?? []).length === 8);
+check('a query at the cap has no overflow counter', !atCapBar.includes(' more'));
+
+// Removing a visible chip must still address the right committed token. The
+// rendered list is a prefix of the committed tokens in their original order,
+// which is exactly what keeps `removeToken(index)` correct.
+const chipLabels = [...boundedBar.matchAll(/aria-label="Remove filter ([^"]+)"/g)].map(
+  (match) => match[1]
+);
+eq('the rendered chips are the first tokens in order', chipLabels, manyTokens.slice(0, 8));
+
+/* --------------------- SEC-07: site: values are validated ---------------- */
+
+const searchModule = await server.ssrLoadModule('/src/composables/useSearchEngine.ts');
+
+eq(
+  'a hostname site: value is still a domain filter',
+  searchModule.parseSearchQuery('site:github.com').domain,
+  'github.com'
+);
+eq(
+  'a subdomain is accepted',
+  searchModule.parseSearchQuery('site:docs.github.com').domain,
+  'docs.github.com'
+);
+eq('a single label is accepted', searchModule.parseSearchQuery('site:svelte').domain, 'svelte');
+eq(
+  'a hyphenated multi-label host is accepted',
+  searchModule.parseSearchQuery('site:my-site.example.co.uk').domain,
+  'my-site.example.co.uk'
+);
+eq(
+  'an uppercase host is normalized',
+  searchModule.parseSearchQuery('site:GitHub.COM').domain,
+  'github.com'
+);
+
+// Values that are not hostnames: a markup payload, a path traversal, an
+// underscore, a leading or trailing hyphen, an empty label, and a bare dot.
+const nonHostnames = [
+  'site:<script>alert(1)</script>',
+  'site:../../etc/passwd',
+  'site:a_b.com',
+  'site:-x.com',
+  'site:x-.com',
+  'site:.'
+];
+
+for (const hostile of nonHostnames) {
+  const parsed = searchModule.parseSearchQuery(hostile);
+  check(`a non-hostname site: value is not stored as a domain (${hostile})`, parsed.domain === undefined);
+  eq(`a non-hostname site: value degrades to a free term (${hostile})`, parsed.terms.length, 1);
+}
+
+// A bare `site:` is neither a filter nor a term: there is nothing to match on.
+const bareSite = searchModule.parseSearchQuery('site:');
+check('a bare site: is inert', bareSite.domain === undefined && bareSite.terms.length === 0);
+
+// The value must not be presented as a site filter anywhere downstream. A
+// domain segment is appended bare, while a free term is echoed inside quotes,
+// so the two are distinguishable in the summary.
+const markupSite = searchModule.parseSearchQuery('site:<img src=x onerror=alert(1)>');
+check('a markup site: value never becomes a domain constraint', markupSite.domain === undefined);
+check(
+  'a rejected site: value is summarized as a quoted term, not a site filter',
+  !/(^|· )site:/.test(searchModule.summarizeSearchQuery(markupSite))
+);
+check(
+  'a valid site: value is still summarized as a site filter',
+  /(^|· )site:github\.com/.test(
+    searchModule.summarizeSearchQuery(searchModule.parseSearchQuery('site:github.com'))
+  )
+);
+
 /* -------------------------------- TagSelector ---------------------------- */
 
 const selector = await render(TagSelector, {

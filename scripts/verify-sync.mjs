@@ -27,6 +27,7 @@
  */
 import { createServer } from 'vite';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { readFileSync } from 'node:fs';
 
 globalThis.indexedDB = new IDBFactory();
 globalThis.IDBKeyRange = IDBKeyRange;
@@ -753,6 +754,228 @@ eq(
 );
 
 supabase.from = (table) => buildQuery(table);
+
+/* -------------------------------------------------------------------------- */
+/* DATA-08: remote deletions are replayed from the server tombstones          */
+/* -------------------------------------------------------------------------- */
+
+// A delta pull can only see rows that still exist, so a bookmark deleted on
+// another device never appears in the delta. The `record_tombstone()` trigger
+// records it and the pull replays it here.
+forcedError = null;
+
+const tombstoneStamp = new Date().toISOString();
+const goneBookmarkId = 'bm-gone';
+const goneTagId = 'tag-gone';
+const goneCollectionId = 'col-gone';
+// A distinct pair so the composite-key tombstone can be told apart from the
+// cascades triggered by the bookmark and tag tombstones.
+const gonePivot = ['bm-keep', 'tag-extra'];
+const survivingPivot = ['bm-keep', 'tag-keep'];
+
+// A full local replica: the rows the tombstones are about, plus a row that must
+// survive because no tombstone mentions it.
+await db.bookmarks.bulkPut([
+  localBookmark({ id: goneBookmarkId, collection_id: goneCollectionId }),
+  localBookmark({ id: 'bm-keep' }),
+  localBookmark({ id: 'bm-updated-then-deleted' })
+]);
+const localTag = (id, name) => ({
+  id,
+  user_id: 'verify-user',
+  name,
+  color: '#000000',
+  created_at: tombstoneStamp,
+  updated_at: tombstoneStamp,
+  sync_status: 'synced',
+  last_synced_at: tombstoneStamp
+});
+await db.tags.bulkPut([localTag(goneTagId, 'gone'), localTag('tag-keep', 'keep'), localTag('tag-extra', 'extra')]);
+await db.collections.put({
+  id: goneCollectionId,
+  user_id: 'verify-user',
+  name: 'Gone',
+  icon: 'folder',
+  color: '#000000',
+  parent_id: null,
+  is_system: false,
+  created_at: tombstoneStamp,
+  updated_at: tombstoneStamp,
+  sync_status: 'synced',
+  last_synced_at: tombstoneStamp
+});
+const localPivot = (bookmarkId, tagId) => ({
+  bookmark_id: bookmarkId,
+  tag_id: tagId,
+  user_id: 'verify-user',
+  created_at: tombstoneStamp,
+  sync_status: 'synced',
+  last_synced_at: tombstoneStamp
+});
+await db.bookmark_tags.bulkPut([
+  // Purged because its bookmark is tombstoned.
+  localPivot(goneBookmarkId, 'tag-keep'),
+  // Purged because its tag is tombstoned.
+  localPivot('bm-keep', goneTagId),
+  // Purged by the composite-key tombstone itself.
+  localPivot(gonePivot[0], gonePivot[1]),
+  // No tombstone: must survive.
+  localPivot(survivingPivot[0], survivingPivot[1])
+]);
+
+// The server also reports an update for a row it deleted in the same window.
+// Applying the tombstones last is what keeps the delete the winner.
+remoteRows = {
+  bookmarks: [
+    { ...localBookmark({ id: 'bm-updated-then-deleted' }), title: 'Stale remote edit', updated_at: tombstoneStamp }
+  ],
+  tags: [],
+  collections: [],
+  bookmark_tags: [],
+  tombstones: [
+    { table_name: 'bookmark_tags', record_id: `${gonePivot[0]}:${gonePivot[1]}`, deleted_at: tombstoneStamp },
+    { table_name: 'collections', record_id: goneCollectionId, deleted_at: tombstoneStamp },
+    { table_name: 'tags', record_id: goneTagId, deleted_at: tombstoneStamp },
+    { table_name: 'bookmarks', record_id: goneBookmarkId, deleted_at: tombstoneStamp },
+    { table_name: 'bookmarks', record_id: 'bm-updated-then-deleted', deleted_at: tombstoneStamp }
+  ]
+};
+
+await sync.pullRemoteChanges();
+
+eq('a tombstoned bookmark is removed locally', await db.bookmarks.get(goneBookmarkId), undefined);
+eq('a tombstoned tag is removed locally', await db.tags.get(goneTagId), undefined);
+eq('a tombstoned collection is removed locally', await db.collections.get(goneCollectionId), undefined);
+eq('a tombstoned assignment is removed locally', await db.bookmark_tags.get(gonePivot), undefined);
+
+check(
+  'assignments of a tombstoned bookmark are purged with it',
+  (await db.bookmark_tags.where('bookmark_id').equals(goneBookmarkId).toArray()).length === 0
+);
+check(
+  'assignments of a tombstoned tag are purged with it',
+  (await db.bookmark_tags.where('tag_id').equals(goneTagId).toArray()).length === 0
+);
+
+check('a bookmark with no tombstone survives', (await db.bookmarks.get('bm-keep')) !== undefined);
+check('a tag with no tombstone survives', (await db.tags.get('tag-keep')) !== undefined);
+check(
+  'an assignment with no tombstone survives',
+  (await db.bookmark_tags.get([survivingPivot[0], survivingPivot[1]])) !== undefined
+);
+
+// The delete must win over a concurrent remote update of the same row.
+eq(
+  'a row updated and deleted in the same window stays deleted',
+  await db.bookmarks.get('bm-updated-then-deleted'),
+  undefined
+);
+
+// The tombstones are part of the delta, so the watermark must account for them.
+eq('the pull watermark covers the tombstones', sync.lastSyncedAt.value, tombstoneStamp);
+
+// Tombstones are requested with the watermark column, oldest first, in one page.
+const tombstoneRequests = requests.filter((request) => request.table === 'tombstones');
+check(
+  'the tombstone delta is filtered by deletion time',
+  tombstoneRequests.some((request) => request.op === 'select:gt' && request.column === 'deleted_at')
+);
+check(
+  'the tombstone delta is ordered oldest first',
+  tombstoneRequests.some(
+    (request) => request.op === 'select:order' && request.options?.ascending === true
+  )
+);
+check(
+  'the tombstone delta is bounded to one page',
+  tombstoneRequests.some((request) => request.op === 'select:range' && request.to === syncModule.PAGE_SIZE - 1)
+);
+
+// Replaying the same tombstones is idempotent: a second pull is a no-op.
+const survivorsBefore = await db.bookmarks.count();
+await sync.pullRemoteChanges();
+eq('replaying tombstones changes nothing', await db.bookmarks.count(), survivorsBefore);
+
+// An empty tombstone delta must not resurrect anything either.
+remoteRows = { bookmarks: [], tags: [], collections: [], bookmark_tags: [], tombstones: [] };
+await sync.pullRemoteChanges();
+check('an empty tombstone delta leaves the replica alone', (await db.bookmarks.count()) === survivorsBefore);
+
+// A deployment without the tombstones migration must keep synchronizing: the
+// failed lookup is tolerated instead of failing the whole pull. Only the
+// tombstones query is made to fail, so the content delta still has to land.
+const passthroughFrom = supabase.from;
+supabase.from = (table) =>
+  table === 'tombstones'
+    ? {
+        select: () => ({
+          gt: () => ({
+            order: () => ({
+              range: () =>
+                Promise.resolve({
+                  data: null,
+                  error: { message: 'relation "public.tombstones" does not exist' }
+                })
+            })
+          })
+        })
+      }
+    : passthroughFrom(table);
+
+remoteRows = {
+  bookmarks: [{ ...localBookmark({ id: 'bm-after-tombstone-failure' }) }],
+  tags: [],
+  collections: [],
+  bookmark_tags: [],
+  tombstones: []
+};
+await sync.pullRemoteChanges();
+supabase.from = passthroughFrom;
+
+check(
+  'a failed tombstone lookup does not fail the content pull',
+  (await db.bookmarks.get('bm-after-tombstone-failure')) !== undefined
+);
+eq('a tolerated tombstone failure raises no sync error', sync.syncError.value, null);
+forcedError = null;
+
+/* -------------------------------------------------------------------------- */
+/* The migration must actually declare the objects the client depends on      */
+/* -------------------------------------------------------------------------- */
+
+const migrationSource = readFileSync('supabase/migrations/0001_init.sql', 'utf8');
+
+for (const [label, needle] of [
+  ['the bookmark→collection ownership guard', 'check_bookmark_collection_ownership'],
+  ['the bookmark_tags ownership guard', 'check_bookmark_tag_ownership'],
+  ['the collection guard trigger', 'tr_bookmarks_collection_ownership'],
+  ['the bookmark_tags guard trigger', 'tr_bookmark_tags_ownership'],
+  ['the tombstones table', 'create table if not exists public.tombstones'],
+  ['the tombstones RLS policy', 'create policy "Users manage own tombstones"'],
+  ['the tombstone recorder', 'public.record_tombstone()'],
+  ['the bookmark tombstone trigger', 'tr_bookmarks_tombstone'],
+  ['the tag tombstone trigger', 'tr_tags_tombstone'],
+  ['the collection tombstone trigger', 'tr_collections_tombstone'],
+  ['the assignment tombstone trigger', 'tr_bookmark_tags_tombstone']
+]) {
+  check(`source: the migration declares ${label}`, migrationSource.includes(needle));
+}
+
+// The recorder fires while the owner is being deleted, so it must be able to
+// read `auth.users` and insert past the tombstones policy; both are asserted by
+// `supabase/tests/tenant_isolation.sql`, which needs a live database.
+check(
+  'source: the tombstone recorder runs with definer rights',
+  /create or replace function public\.record_tombstone\(\)[\s\S]{0,120}?security definer/.test(
+    migrationSource
+  )
+);
+check(
+  'source: the ownership guards stay invoker-rights so they cannot become an existence oracle',
+  !/create or replace function public\.check_bookmark_(collection|tag)_ownership\(\)[\s\S]{0,200}?security definer/.test(
+    migrationSource
+  )
+);
 
 /* -------------------------------------------------------------------------- */
 

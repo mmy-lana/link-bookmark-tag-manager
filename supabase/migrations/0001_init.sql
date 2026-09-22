@@ -198,3 +198,151 @@ create policy "Users manage own bookmark tags" on public.bookmark_tags
     for all
     using (auth.uid() = user_id)
     with check (auth.uid() = user_id);
+
+-- Cross-tenant reference guards (SEC-06) --------------------------------------
+--
+-- The policies above constrain the row being written, never the rows it points
+-- at. A caller who guesses a valid uuid can therefore attach their own bookmark
+-- to another tenant's collection, or their own tag assignment to another
+-- tenant's bookmark or tag: the foreign key proves the target exists, not that
+-- the caller owns it. Both triggers assert ownership on the referenced row.
+--
+-- Like `check_collection_cycle`, these functions run as the invoking role, so
+-- the lookups below are filtered by the owner policies: a row the caller may not
+-- read is invisible, yields NULL and fails the `is distinct from` test with the
+-- same message as a foreign row. The check is therefore not an existence oracle
+-- for guessed identifiers, while references inside the caller's own tenant stay
+-- visible and keep working.
+create or replace function public.check_bookmark_collection_ownership()
+returns trigger as $$
+begin
+    if new.collection_id is not null then
+        if (
+            select c.user_id
+            from public.collections c
+            where c.id = new.collection_id
+        ) is distinct from new.user_id then
+            raise exception 'Referenced collection must belong to the same user';
+        end if;
+    end if;
+    return new;
+end;
+$$ language plpgsql;
+
+drop trigger if exists tr_bookmarks_collection_ownership on public.bookmarks;
+create trigger tr_bookmarks_collection_ownership
+    before insert or update on public.bookmarks
+    for each row execute function public.check_bookmark_collection_ownership();
+
+create or replace function public.check_bookmark_tag_ownership()
+returns trigger as $$
+begin
+    if (
+        select b.user_id
+        from public.bookmarks b
+        where b.id = new.bookmark_id
+    ) is distinct from new.user_id then
+        raise exception 'Referenced bookmark must belong to the same user';
+    end if;
+
+    if (
+        select t.user_id
+        from public.tags t
+        where t.id = new.tag_id
+    ) is distinct from new.user_id then
+        raise exception 'Referenced tag must belong to the same user';
+    end if;
+
+    return new;
+end;
+$$ language plpgsql;
+
+drop trigger if exists tr_bookmark_tags_ownership on public.bookmark_tags;
+create trigger tr_bookmark_tags_ownership
+    before insert or update on public.bookmark_tags
+    for each row execute function public.check_bookmark_tag_ownership();
+
+-- Deletion tombstones (DATA-08) -----------------------------------------------
+--
+-- A delta pull can only see rows that still exist, so a bookmark deleted on
+-- another device simply drops out of the delta and the local copy lives on
+-- forever. Every delete is recorded here instead, and each client replays the
+-- tombstones it has not seen yet.
+--
+-- Tombstones are deliberately retained rather than purged once delivered: the
+-- pull is a watermark query, not a per-device acknowledgement, so a device that
+-- has not pulled yet still needs them. Retention is bounded server-side by
+-- `deleted_at` instead.
+create table if not exists public.tombstones (
+    id uuid primary key default uuid_generate_v4(),
+    user_id uuid not null references auth.users (id) on delete cascade,
+    table_name text not null,
+    record_id text not null,
+    deleted_at timestamptz not null default now()
+);
+
+create index if not exists idx_tombstones_user_deleted
+    on public.tombstones (user_id, deleted_at desc);
+
+alter table public.tombstones enable row level security;
+drop policy if exists "Users manage own tombstones" on public.tombstones;
+create policy "Users manage own tombstones" on public.tombstones
+    for all
+    using (auth.uid() = user_id)
+    with check (auth.uid() = user_id);
+
+-- `old.user_id` is not a valid `auth.users` id while that account is itself
+-- being deleted: the cascade removes the bookmarks, and this trigger would then
+-- insert a tombstone whose owner no longer exists, so `tombstones_user_id_fkey`
+-- would abort the whole account deletion. Account teardown is not a replication
+-- event anyway — every device is signed out and wiped — so the insert is
+-- skipped when the owner is gone.
+--
+-- The guard has to read `auth.users`, which `authenticated` may not do, and the
+-- insert must also survive a teardown performed by a role with no end-user
+-- session (`auth.uid()` is NULL, so the tombstones `with check` would reject
+-- it). The function is therefore `security definer` and runs as its owner. That
+-- grants no new reach to a caller: it can only fire by deleting a row it already
+-- owns under RLS, and `old.user_id` is then its own id — a tombstone it could
+-- insert directly. `search_path` is pinned and every object is schema-qualified
+-- so the definer rights cannot be redirected through a caller-controlled schema.
+create or replace function public.record_tombstone()
+returns trigger
+security definer
+set search_path = ''
+as $$
+begin
+    if not exists (select 1 from auth.users u where u.id = old.user_id) then
+        return old;
+    end if;
+
+    if tg_table_name = 'bookmark_tags' then
+        insert into public.tombstones (user_id, table_name, record_id, deleted_at)
+        values (old.user_id, tg_table_name, old.bookmark_id || ':' || old.tag_id, now());
+    else
+        insert into public.tombstones (user_id, table_name, record_id, deleted_at)
+        values (old.user_id, tg_table_name, old.id::text, now());
+    end if;
+    return old;
+end;
+$$ language plpgsql;
+
+drop trigger if exists tr_bookmarks_tombstone on public.bookmarks;
+create trigger tr_bookmarks_tombstone
+    after delete on public.bookmarks
+    for each row execute function public.record_tombstone();
+
+drop trigger if exists tr_tags_tombstone on public.tags;
+create trigger tr_tags_tombstone
+    after delete on public.tags
+    for each row execute function public.record_tombstone();
+
+drop trigger if exists tr_collections_tombstone on public.collections;
+create trigger tr_collections_tombstone
+    after delete on public.collections
+    for each row execute function public.record_tombstone();
+
+drop trigger if exists tr_bookmark_tags_tombstone on public.bookmark_tags;
+create trigger tr_bookmark_tags_tombstone
+    after delete on public.bookmark_tags
+    for each row execute function public.record_tombstone();

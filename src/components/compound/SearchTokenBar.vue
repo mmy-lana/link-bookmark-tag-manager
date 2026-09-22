@@ -62,7 +62,28 @@ function classify(token: string): TokenVisual {
   return { kind: 'term', label: token };
 }
 
+/**
+ * Chips rendered before the rest collapse into a counter (PERF-03).
+ *
+ * The bar re-renders on every keystroke, and a pathological query (a pasted
+ * document, a script that appends tokens) previously produced one removable
+ * badge per token — each with its own label, remove handler and 44px target.
+ * Capping the rendered set bounds that work without hiding the fact that more
+ * filters are active.
+ */
+const MAX_VISIBLE_CHIPS = 8;
+
 const tokenVisuals = computed<TokenVisual[]>(() => committedTokens.value.map(classify));
+
+/**
+ * The chips actually rendered. This is a *prefix* of `tokenVisuals`, so the
+ * index handed to `removeToken()` still addresses the right committed token.
+ */
+const visibleTokens = computed<TokenVisual[]>(() => tokenVisuals.value.slice(0, MAX_VISIBLE_CHIPS));
+
+const overflowCount = computed<number>(() =>
+  Math.max(0, tokenVisuals.value.length - MAX_VISIBLE_CHIPS)
+);
 
 /** Writes the query back, normalizing whitespace. */
 function writeQuery(tokens: string[]): void {
@@ -159,7 +180,7 @@ defineExpose({ focusSearch });
     <Search class="w-4 h-4 text-zinc-400 shrink-0" aria-hidden="true" />
 
     <UiBadge
-      v-for="(token, index) in tokenVisuals"
+      v-for="(token, index) in visibleTokens"
       :key="`${token.kind}-${token.label}-${index}`"
       :variant="token.kind === 'term' ? 'neutral' : 'default'"
       size="sm"
@@ -169,6 +190,10 @@ defineExpose({ focusSearch });
       @remove="removeToken(index)"
     >
       {{ token.label }}
+    </UiBadge>
+
+    <UiBadge v-if="overflowCount > 0" variant="neutral" size="sm" class="shrink-0">
+      +{{ overflowCount }} more
     </UiBadge>
 
     <input
