@@ -119,10 +119,65 @@ const lastSyncedAt = ref<string | null>(readLastSyncTimestamp());
 /* Helpers                                                                    */
 /* -------------------------------------------------------------------------- */
 
+/** Generic description shown when a remote failure would expose schema internals. */
+const REMOTE_REJECTED_MESSAGE = 'The server rejected the request. Try again in a moment.';
+
+/**
+ * Signatures of a raw PostgreSQL / PostgREST driver error.
+ *
+ * A driver message quotes schema objects — relation, column, constraint and RLS
+ * policy names — and sometimes echoes the offending statement. Rendering those
+ * in the UI, or storing them as the outbox `last_error`, fingerprints the
+ * backend for anyone who can trigger an error on demand, so any match is
+ * replaced by a generic description (CODE-01).
+ */
+const REMOTE_FINGERPRINT_PATTERNS: readonly RegExp[] = [
+  /\brelation\b/i,
+  /\bcolumn\b/i,
+  /\bconstraint\b/i,
+  /\bpolicy\b/i,
+  /\brow-level security\b/i,
+  /\bpermission denied for\b/i,
+  /\bduplicate key value\b/i,
+  /\bviolates\b/i,
+  /\bdoes not exist\b/i,
+  /\bsqlstate\b/i,
+  /\bpg_catalog\b/i,
+  /\bpostgrest\b/i,
+  /\bpublic\.[a-z_]/i,
+  /\bselect\b[\s\S]*\bfrom\b/i,
+  /\bstack trace\b/i
+];
+
+/** Driver dumps longer than this carry more detail than a user can act on. */
+const REMOTE_ERROR_MAX_LENGTH = 240;
+
+/**
+ * Normalizes a failure that came back from the database into a string that is
+ * safe to render and to store in the outbox (CODE-01).
+ *
+ * Messages quoting schema internals, echoing SQL, or exceeding a sane length
+ * are replaced by `fallback`. Diagnostics produced by this module itself (for
+ * example a malformed composite key) never reach this function: only messages
+ * that originated on the server do.
+ */
+export function sanitizeRemoteError(
+  message: string,
+  fallback: string = REMOTE_REJECTED_MESSAGE
+): string {
+  const trimmed = message.trim();
+
+  if (trimmed.length === 0) return fallback;
+  if (trimmed.length > REMOTE_ERROR_MAX_LENGTH) return fallback;
+
+  const leaksInternals = REMOTE_FINGERPRINT_PATTERNS.some((pattern) => pattern.test(trimmed));
+  return leaksInternals ? fallback : trimmed;
+}
+
 /** Normalizes anything thrown by the Supabase client into a display string. */
 function toErrorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === 'string' && error.length > 0) return error;
+  if (error instanceof Error) return sanitizeRemoteError(error.message, fallback);
+  if (typeof error === 'string' && error.length > 0) return sanitizeRemoteError(error, fallback);
   return fallback;
 }
 
@@ -206,11 +261,11 @@ async function deliverMutation(item: SyncMutationRecord): Promise<string | null>
         .from('bookmark_tags')
         .delete()
         .match({ bookmark_id: key.bookmarkId, tag_id: key.tagId });
-      return error ? error.message : null;
+      return error ? sanitizeRemoteError(error.message) : null;
     }
 
     const { error } = await supabase.from(item.table_name).delete().eq('id', item.record_id);
-    return error ? error.message : null;
+    return error ? sanitizeRemoteError(error.message) : null;
   }
 
   if (item.action === 'UPDATE') {
@@ -221,11 +276,11 @@ async function deliverMutation(item: SyncMutationRecord): Promise<string | null>
         .from('bookmark_tags')
         .update(payload)
         .match({ bookmark_id: key.bookmarkId, tag_id: key.tagId });
-      return error ? error.message : null;
+      return error ? sanitizeRemoteError(error.message) : null;
     }
 
     const { error } = await supabase.from(item.table_name).update(payload).eq('id', item.record_id);
-    return error ? error.message : null;
+    return error ? sanitizeRemoteError(error.message) : null;
   }
 
   // INSERT: upsert keeps replays idempotent when a previous attempt actually
@@ -233,7 +288,7 @@ async function deliverMutation(item: SyncMutationRecord): Promise<string | null>
   const conflictTarget =
     item.table_name === 'bookmark_tags' ? { onConflict: 'bookmark_id,tag_id' } : undefined;
   const { error } = await supabase.from(item.table_name).upsert(payload, conflictTarget);
-  return error ? error.message : null;
+  return error ? sanitizeRemoteError(error.message) : null;
 }
 
 /** True when an entry's backoff window has elapsed and it may be retried. */
