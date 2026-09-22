@@ -27,8 +27,12 @@ import type {
   LocalBookmark,
   LocalBookmarkTagPivot,
   LocalCollection,
+  LocalTag,
   NewBookmarkInput,
   SortOption,
+  SyncAction,
+  SyncMutationRecord,
+  SyncTableName,
   ViewMode
 } from '@/types/bookmark';
 
@@ -98,6 +102,18 @@ export interface BookmarkCounts {
   unsorted: number;
   byCollection: Record<string, number>;
 }
+
+/**
+ * One local mutation collected by the batch engine before the selection is
+ * committed.
+ *
+ * Building a plan first is what turns a bulk action into a single Dexie
+ * transaction with a single outbox flush, instead of one transaction and one
+ * network round trip per selected bookmark.
+ */
+export type BatchOperation =
+  | { kind: 'bookmark-patch'; id: string; patch: Partial<LocalBookmark> }
+  | { kind: 'bookmark-add-tag'; id: string; tagId: string; userId: string };
 
 export interface BookmarkStoreState {
   bookmarks: Ref<BookmarkWithDetails[]>;
@@ -174,7 +190,19 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
   /* Reads                                                                   */
   /* ---------------------------------------------------------------------- */
 
-  /** Loads bookmarks and joins their tags and collection from IndexedDB. */
+  /**
+   * Loads bookmarks and joins their tags and collection from IndexedDB.
+   *
+   * PERF-01: the join is resolved in a single pass. The previous implementation
+   * built two intermediate arrays per row (`map` then `filter`) and re-walked
+   * the junction table through closures, so the cost scaled with allocations
+   * rather than with rows. Reading the four tables in parallel and grouping the
+   * pivots before the loop keeps the reload at one array plus one allocation per
+   * tag assignment.
+   *
+   * Bookmarks without tags receive their own empty array: a single shared one
+   * would be a latent aliasing bug the moment a caller mutated `tags` in place.
+   */
   async function loadBookmarks(): Promise<void> {
     isLoading.value = true;
     loadError.value = null;
@@ -187,33 +215,51 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
         db.collections.toArray()
       ]);
 
-      const tagMap = new Map(rawTags.map((tag) => [tag.id, tag]));
-      const collectionMap = new Map(rawCollections.map((collection) => [collection.id, collection]));
+      const tagMap = new Map<string, LocalTag>();
+      for (const tag of rawTags) {
+        tagMap.set(tag.id, tag);
+      }
 
+      const collectionMap = new Map<string, LocalCollection>();
+      for (const collection of rawCollections) {
+        collectionMap.set(collection.id, collection);
+      }
+
+      // Group the junction rows in one pass over the pivot table.
       const tagIdsByBookmark = new Map<string, string[]>();
       for (const pivot of rawPivots) {
         const existing = tagIdsByBookmark.get(pivot.bookmark_id);
-        if (existing) {
-          existing.push(pivot.tag_id);
-        } else {
+        if (existing === undefined) {
           tagIdsByBookmark.set(pivot.bookmark_id, [pivot.tag_id]);
+        } else {
+          existing.push(pivot.tag_id);
         }
       }
 
-      bookmarks.value = rawBookmarks.map((bookmark) => {
-        const assignedTags = (tagIdsByBookmark.get(bookmark.id) ?? [])
-          .map((tagId) => tagMap.get(tagId))
-          .filter((tag): tag is NonNullable<typeof tag> => tag !== undefined);
+      const joined: BookmarkWithDetails[] = [];
 
-        return {
+      for (const bookmark of rawBookmarks) {
+        const tagIds = tagIdsByBookmark.get(bookmark.id);
+        const assignedTags: LocalTag[] = [];
+
+        if (tagIds !== undefined) {
+          for (const tagId of tagIds) {
+            const tag = tagMap.get(tagId);
+            if (tag !== undefined) assignedTags.push(tag);
+          }
+        }
+
+        joined.push({
           ...bookmark,
           tags: assignedTags,
-          collection: bookmark.collection_id
-            ? (collectionMap.get(bookmark.collection_id) ?? null)
-            : null
-        };
-      });
+          collection:
+            bookmark.collection_id === null
+              ? null
+              : (collectionMap.get(bookmark.collection_id) ?? null)
+        });
+      }
 
+      bookmarks.value = joined;
       collections.value = rawCollections;
     } catch (error: unknown) {
       loadError.value = error instanceof Error ? error.message : 'Unable to read local bookmarks.';
@@ -366,6 +412,45 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
   /* ---------------------------------------------------------------------- */
 
   /**
+   * Appends an entry to the outbox without leaving the surrounding Dexie
+   * transaction.
+   *
+   * `sync.stageMutation()` also triggers a flush, and a flush started inside an
+   * open transaction would read `sync_queue` from within it. The transactional
+   * paths therefore stage here and trigger exactly one flush once the
+   * transaction has committed.
+   */
+  function stageOutboxMutation(
+    table: SyncTableName,
+    recordId: string,
+    action: SyncAction,
+    payload: Record<string, unknown>
+  ): Promise<string> {
+    const entry: SyncMutationRecord = {
+      id: createUuid(),
+      table_name: table,
+      record_id: recordId,
+      action,
+      payload,
+      created_at: new Date().toISOString(),
+      attempts: 0
+    };
+
+    return db.sync_queue.add(entry);
+  }
+
+  /**
+   * Opportunistically flushes the outbox after a local write has committed.
+   * Mirrors the engine's own connectivity gate so an offline capture stays
+   * silent instead of surfacing a transport error.
+   */
+  function flushOutboxIfOnline(): void {
+    if (navigator.onLine) {
+      void sync.processSyncQueue();
+    }
+  }
+
+  /**
    * Applies a bookmark patch locally, queues the remote update and refreshes the
    * in-memory row. `patch` must contain only remote columns.
    */
@@ -405,7 +490,7 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     };
 
     await db.bookmark_tags.add(pivot);
-    await sync.stageMutation('bookmark_tags', `${bookmarkId}:${tagId}`, 'INSERT', { ...pivot });
+    await stageOutboxMutation('bookmark_tags', `${bookmarkId}:${tagId}`, 'INSERT', { ...pivot });
   }
 
   /** Removes a tag assignment locally and queues the remote delete. */
@@ -414,14 +499,21 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     if (!existing) return;
 
     await db.bookmark_tags.delete([bookmarkId, tagId]);
-    await sync.stageMutation('bookmark_tags', `${bookmarkId}:${tagId}`, 'DELETE', {});
+    await stageOutboxMutation('bookmark_tags', `${bookmarkId}:${tagId}`, 'DELETE', {});
   }
 
   /* ---------------------------------------------------------------------- */
   /* Single-bookmark operations                                              */
   /* ---------------------------------------------------------------------- */
 
-  /** Creates a bookmark locally and queues the remote insert. */
+  /**
+   * Creates a bookmark locally and queues the remote insert.
+   *
+   * DATA-04: the bookmark row, its tag assignments and every outbox entry are
+   * committed as one unit. A mid-capture failure (quota exhaustion, a closed tab,
+   * an interrupt) can no longer leave a bookmark without its tags, or a queued
+   * mutation whose local row was never written.
+   */
   async function addBookmark(input: NewBookmarkInput): Promise<string> {
     isMutating.value = true;
 
@@ -429,6 +521,8 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
       const userId = await sync.resolveActiveUserId();
       const now = new Date().toISOString();
       const id = createUuid();
+      // A repeated tag id would collide on the composite pivot key.
+      const tagIds = [...new Set(input.tag_ids)];
 
       const localBookmark: LocalBookmark = {
         id,
@@ -450,12 +544,31 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
         last_synced_at: null
       };
 
-      await db.bookmarks.add(localBookmark);
-      await sync.stageMutation('bookmarks', id, 'INSERT', { ...localBookmark });
+      await db.transaction(
+        'rw',
+        [db.bookmarks, db.bookmark_tags, db.sync_queue],
+        async () => {
+          await db.bookmarks.add(localBookmark);
+          await stageOutboxMutation('bookmarks', id, 'INSERT', { ...localBookmark });
 
-      for (const tagId of input.tag_ids) {
-        await addPivot(id, tagId, userId);
-      }
+          for (const tagId of tagIds) {
+            const pivot: LocalBookmarkTagPivot = {
+              bookmark_id: id,
+              tag_id: tagId,
+              user_id: userId,
+              created_at: now,
+              sync_status: 'pending_insert',
+              last_synced_at: null
+            };
+
+            await db.bookmark_tags.add(pivot);
+            await stageOutboxMutation('bookmark_tags', `${id}:${tagId}`, 'INSERT', { ...pivot });
+          }
+        }
+      );
+
+      // One flush for the whole capture, after the transaction has committed.
+      flushOutboxIfOnline();
 
       await loadBookmarks();
       await tagStore.refreshUsage();
@@ -563,20 +676,23 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     try {
       const userId = await sync.resolveActiveUserId();
       const current = await db.bookmark_tags.where('bookmark_id').equals(id).toArray();
-      const currentIds = current.map((pivot) => pivot.tag_id);
-      const nextIds = [...new Set(tagIds)];
+      const currentIds = new Set(current.map((pivot) => pivot.tag_id));
+      const nextIds = new Set(tagIds);
 
       for (const tagId of nextIds) {
-        if (!currentIds.includes(tagId)) {
+        if (!currentIds.has(tagId)) {
           await addPivot(id, tagId, userId);
         }
       }
 
       for (const tagId of currentIds) {
-        if (!nextIds.includes(tagId)) {
+        if (!nextIds.has(tagId)) {
           await removePivot(id, tagId);
         }
       }
+
+      // One flush for the whole diff instead of one per added/removed pivot.
+      flushOutboxIfOnline();
 
       await loadBookmarks();
       await tagStore.refreshUsage();
@@ -625,25 +741,89 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
   /* Batch engine                                                            */
   /* ---------------------------------------------------------------------- */
 
-  /** Runs `operation` over the selection while reporting progress/errors once. */
+  /**
+   * Runs a planned batch over the current selection.
+   *
+   * DATA-04 / PERF-01: the whole plan is committed in one Dexie transaction and
+   * followed by exactly one outbox flush. The previous implementation walked the
+   * selection one bookmark at a time, opening a transaction *and* a network flush
+   * per row: a 300-item batch produced 300 round trips, and any other reader of
+   * the replica could observe it half-applied.
+   *
+   * `buildPlan` is called with the frozen selection, so a plan is derived before
+   * any write happens and the transaction body stays purely mechanical.
+   */
   async function runBulk(
-    operation: (id: string) => Promise<void>,
+    buildPlan: (targets: string[]) => BatchOperation[],
     successMessage: (count: number) => string
   ): Promise<void> {
     const targets = [...selectedIds.value];
     if (targets.length === 0) return;
 
     isMutating.value = true;
-    let failed = 0;
 
     try {
-      for (const id of targets) {
-        try {
-          await operation(id);
-        } catch {
-          failed += 1;
+      const plan = buildPlan(targets);
+      const now = new Date().toISOString();
+
+      const failed = await db.transaction(
+        'rw',
+        [db.bookmarks, db.bookmark_tags, db.sync_queue],
+        async () => {
+          let missing = 0;
+
+          for (const operation of plan) {
+            // Every operation targets an existing bookmark; one that vanished
+            // between planning and committing counts as a failure.
+            const bookmark = await db.bookmarks.get(operation.id);
+            if (bookmark === undefined) {
+              missing += 1;
+              continue;
+            }
+
+            if (operation.kind === 'bookmark-add-tag') {
+              const existingPivot = await db.bookmark_tags.get([operation.id, operation.tagId]);
+              // Already assigned: a no-op, not a failure.
+              if (existingPivot) continue;
+
+              const pivot: LocalBookmarkTagPivot = {
+                bookmark_id: operation.id,
+                tag_id: operation.tagId,
+                user_id: operation.userId,
+                created_at: now,
+                sync_status: 'pending_insert',
+                last_synced_at: null
+              };
+
+              await db.bookmark_tags.add(pivot);
+              await stageOutboxMutation(
+                'bookmark_tags',
+                `${operation.id}:${operation.tagId}`,
+                'INSERT',
+                { ...pivot }
+              );
+              continue;
+            }
+
+            const changes = {
+              ...operation.patch,
+              updated_at: now,
+              sync_status: 'pending_update' as const
+            };
+
+            await db.bookmarks.update(operation.id, changes);
+            await stageOutboxMutation('bookmarks', operation.id, 'UPDATE', {
+              ...operation.patch,
+              updated_at: now
+            });
+          }
+
+          return missing;
         }
-      }
+      );
+
+      // A single flush covers the entire batch, after the commit.
+      flushOutboxIfOnline();
 
       if (failed > 0) {
         toastError(
@@ -664,35 +844,62 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
 
   async function bulkFavorite(): Promise<void> {
     await runBulk(
-      (id) => setFavorite(id, true),
+      (targets) =>
+        targets.map<BatchOperation>((id) => ({
+          kind: 'bookmark-patch',
+          id,
+          patch: { is_favorite: true }
+        })),
       (count) => `${count} bookmark${count === 1 ? '' : 's'} added to favorites`
     );
   }
 
   async function bulkArchive(): Promise<void> {
     await runBulk(
-      (id) => setArchiveState(id, true),
+      (targets) =>
+        targets.map<BatchOperation>((id) => ({
+          kind: 'bookmark-patch',
+          id,
+          // Archiving implies leaving the trash, as in setArchiveState().
+          patch: { is_archived: true, is_trash: false }
+        })),
       (count) => `${count} bookmark${count === 1 ? '' : 's'} archived`
     );
   }
 
   async function bulkTrash(): Promise<void> {
     await runBulk(
-      (id) => setTrashState(id, true),
+      (targets) =>
+        targets.map<BatchOperation>((id) => ({
+          kind: 'bookmark-patch',
+          id,
+          // Trashing implies leaving the archive, as in setTrashState().
+          patch: { is_trash: true, is_archived: false }
+        })),
       (count) => `${count} bookmark${count === 1 ? '' : 's'} moved to trash`
     );
   }
 
   async function bulkRestore(): Promise<void> {
     await runBulk(
-      (id) => setTrashState(id, false),
+      (targets) =>
+        targets.map<BatchOperation>((id) => ({
+          kind: 'bookmark-patch',
+          id,
+          patch: { is_trash: false }
+        })),
       (count) => `${count} bookmark${count === 1 ? '' : 's'} restored`
     );
   }
 
   async function bulkMoveToCollection(collectionId: string | null): Promise<void> {
     await runBulk(
-      (id) => applyBookmarkPatch(id, { collection_id: collectionId }).then(() => undefined),
+      (targets) =>
+        targets.map<BatchOperation>((id) => ({
+          kind: 'bookmark-patch',
+          id,
+          patch: { collection_id: collectionId }
+        })),
       (count) => `${count} bookmark${count === 1 ? '' : 's'} moved`
     );
   }
@@ -700,31 +907,24 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
   /** Adds tags to every selected bookmark without removing existing ones. */
   async function bulkAddTags(tagIds: string[]): Promise<void> {
     if (tagIds.length === 0) return;
+    if (selectedIds.value.size === 0) return;
 
-    const targets = [...selectedIds.value];
-    if (targets.length === 0) return;
+    const uniqueTagIds = [...new Set(tagIds)];
+    const userId = await sync.resolveActiveUserId();
 
-    isMutating.value = true;
-
-    try {
-      const userId = await sync.resolveActiveUserId();
-
-      for (const bookmarkId of targets) {
-        for (const tagId of tagIds) {
-          await addPivot(bookmarkId, tagId, userId);
-        }
-      }
-
-      toastSuccess(
-        `${tagIds.length} tag${tagIds.length === 1 ? '' : 's'} added to ${targets.length} bookmark${targets.length === 1 ? '' : 's'}`
-      );
-
-      clearSelection();
-      await loadBookmarks();
-      await tagStore.refreshUsage();
-    } finally {
-      isMutating.value = false;
-    }
+    await runBulk(
+      (targets) =>
+        targets.flatMap((id) =>
+          uniqueTagIds.map<BatchOperation>((tagId) => ({
+            kind: 'bookmark-add-tag',
+            id,
+            tagId,
+            userId
+          }))
+        ),
+      (count) =>
+        `${uniqueTagIds.length} tag${uniqueTagIds.length === 1 ? '' : 's'} added to ${count} bookmark${count === 1 ? '' : 's'}`
+    );
   }
 
   /* ---------------------------------------------------------------------- */
