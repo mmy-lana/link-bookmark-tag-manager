@@ -170,31 +170,57 @@ async function handleSubmit(): Promise<void> {
   }
 }
 
-/** Signs out and clears the local replica so no cached data is left behind. */
+/**
+ * Signs out and clears the local replica so no cached data is left behind.
+ *
+ * SEC-04: the purge is unconditional. `supabase.auth.signOut()` reaches the
+ * network, so it can fail or hang while the device is offline, and the previous
+ * implementation returned early on error — leaving one account's bookmarks in
+ * IndexedDB for whoever opened the browser next. Every step that removes local
+ * data is therefore guaranteed to run, and `syncStore.dispose()` runs even if
+ * the purge itself throws, so the engine can never keep retrying with a session
+ * that no longer exists.
+ */
 async function handleSignOut(): Promise<void> {
   isSigningOut.value = true;
 
+  let serverError: string | null = null;
+  let purgeError: string | null = null;
+
   try {
     const { error } = await supabase.auth.signOut();
-    if (error) {
-      toastError('Sign out failed', error.message);
-      return;
-    }
-
-    await resetLocalDatabase();
-    await bookmarkStore.loadAll();
-    await tagStore.loadTags();
-
-    // With no session the server would reject every queued write, so the engine
-    // is torn down instead of retrying unauthorized requests. Signing back in
-    // re-initializes it.
-    syncStore.dispose();
-
-    session.value = null;
-    toastSuccess('Signed out', 'Local data was cleared from this device.');
+    if (error) serverError = error.message;
+  } catch (error: unknown) {
+    serverError =
+      error instanceof Error ? error.message : 'The server session could not be closed.';
   } finally {
-    isSigningOut.value = false;
+    try {
+      await resetLocalDatabase();
+      await bookmarkStore.loadAll();
+      await tagStore.loadTags();
+    } catch (error: unknown) {
+      purgeError = error instanceof Error ? error.message : 'The local replica could not be cleared.';
+    } finally {
+      // With no session the server would reject every queued write, so the
+      // engine is torn down instead of retrying unauthorized requests. Signing
+      // back in re-initializes it.
+      syncStore.dispose();
+      session.value = null;
+      isSigningOut.value = false;
+    }
   }
+
+  if (purgeError !== null) {
+    toastError('Sign out incomplete', `${purgeError} Close the browser to clear the remaining data.`);
+    return;
+  }
+
+  if (serverError !== null) {
+    toastError('Signed out on this device', `${serverError} The cached library was cleared locally.`);
+    return;
+  }
+
+  toastSuccess('Signed out', 'Local data was cleared from this device.');
 }
 
 /** Continues in guest mode without an account. */
