@@ -446,7 +446,16 @@ check('identifiers fall back to random bytes without randomUUID', UUID_V4.test(c
 
 Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
 const lastResort = createUuid();
-check('identifiers degrade gracefully without WebCrypto', lastResort.startsWith('id-'));
+// DATA-01: the no-WebCrypto branch must still produce a canonical RFC 4122 v4
+// UUID. The previous `id-<time>-<random>` shape was not valid `uuid` syntax, so
+// Postgres rejected every row that used it during the very sync it was minted
+// for — stranding the capture in the outbox forever.
+check('identifiers stay v4 UUIDs without WebCrypto', UUID_V4.test(lastResort));
+check(
+  'fallback identifiers set the v4 version and variant nibbles',
+  lastResort.charAt(14) === '4' && '89ab'.includes(lastResort.charAt(19)),
+  lastResort
+);
 check('fallback identifiers are unique', lastResort !== createUuid());
 
 if (cryptoDescriptor) {
