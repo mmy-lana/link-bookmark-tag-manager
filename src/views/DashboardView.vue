@@ -511,8 +511,13 @@ const storageLabel = computed<string>(() => {
         </div>
       </header>
 
-      <!-- Stream -->
-      <main class="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 lg:px-6 pt-4" :class="isBottomNavVisible ? 'pb-24' : 'pb-6'">
+      <!--
+        Stream. UI-01: the bottom padding is fixed on phones instead of toggling
+        with the bottom navigation. Selecting a bookmark swaps that bar for the
+        bulk bar, and a padding swap in the same frame moved every row under the
+        user's finger; the reserved space is therefore permanent below lg.
+      -->
+      <main class="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 lg:px-6 pt-4 pb-24 lg:pb-6">
         <div class="flex items-center justify-between gap-3 mb-3">
           <div class="flex items-center gap-2 min-w-0">
             <h1 class="text-sm font-semibold truncate">{{ scopeTitle }}</h1>
