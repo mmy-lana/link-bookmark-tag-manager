@@ -10,6 +10,10 @@
  * Tier 2 is best-effort: any failure (offline, timeout, malformed payload,
  * rate limit) silently degrades to tier 1 so adding a bookmark never fails
  * because of a third-party service.
+ *
+ * Tier 2 is also refused outright for intranet, loopback, link-local and
+ * cloud-metadata hosts, so the provider can never be used as an SSRF proxy
+ * into the network the browser sits in.
  */
 
 /** Metadata resolved for a pasted link. */
@@ -60,9 +64,140 @@ const MAX_URL_LENGTH = 2_048;
 /** Schemes accepted for bookmarks; everything else is rejected outright. */
 const ALLOWED_PROTOCOLS = ['http:', 'https:'];
 
+/** A single dotted-quad label: one to three digits, no sign, no whitespace. */
+const IPV4_LABEL = /^\d{1,3}$/;
+
 function resolveMetadataEndpoint(): string {
   const configured = (import.meta.env.VITE_METADATA_ENDPOINT ?? '').trim();
   return configured.length > 0 ? configured : DEFAULT_METADATA_ENDPOINT;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Internal-host detection (SEC-01)                                           */
+/* -------------------------------------------------------------------------- */
+
+/** True when a normalized hostname is a dotted-quad IPv4 literal. */
+function isIpv4Literal(host: string): boolean {
+  const labels = host.split('.');
+  if (labels.length !== 4) return false;
+
+  return labels.every((label) => {
+    if (!IPV4_LABEL.test(label)) return false;
+    return Number.parseInt(label, 10) <= 255;
+  });
+}
+
+/**
+ * True for every IPv4 range that must never leave the client:
+ * `0.0.0.0/8`, `10.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, the
+ * `172.16.0.0/12` and `192.168.0.0/16` private blocks, and the multicast /
+ * reserved space (`224.0.0.0/4` upward, which includes the limited broadcast
+ * address `255.255.255.255`).
+ *
+ * The caller only reaches this function with an already-validated literal, so
+ * obfuscated forms (`127.1`, `2130706433`, `0x7f000001`) are normalized to
+ * dotted-quad by the WHATWG URL parser before this check runs.
+ */
+function isPrivateOrInternalIpv4(host: string): boolean {
+  const octets = host.split('.').map((label) => Number.parseInt(label, 10));
+  const first = octets[0];
+  const second = octets[1];
+
+  if (first === undefined || second === undefined) return true;
+
+  // 0.0.0.0/8 "this network" and 127.0.0.0/8 loopback.
+  if (first === 0 || first === 127) return true;
+  // RFC 1918 10.0.0.0/8.
+  if (first === 10) return true;
+  // 169.254.0.0/16 link-local, including the 169.254.169.254 metadata endpoint.
+  if (first === 169 && second === 254) return true;
+  // RFC 1918 172.16.0.0/12 (172.16.0.0 - 172.31.255.255).
+  if (first === 172 && second >= 16 && second <= 31) return true;
+  // RFC 1918 192.168.0.0/16.
+  if (first === 192 && second === 168) return true;
+  // Multicast, reserved and the limited broadcast address.
+  if (first >= 224) return true;
+
+  return false;
+}
+
+/**
+ * True for IPv6 loopback, unspecified, link-local, unique-local and
+ * IPv4-mapped addresses that resolve into a private range.
+ */
+function isPrivateOrInternalIpv6(host: string): boolean {
+  // Drop the zone index: `fe80::1%en0` still denotes a link-local address.
+  const address = (host.split('%')[0] ?? '').toLowerCase();
+
+  if (address === '::1' || address === '::') return true;
+  // fe80::/10 link-local, fc00::/7 unique-local.
+  if (address.startsWith('fe80:') || address.startsWith('fc') || address.startsWith('fd')) {
+    return true;
+  }
+
+  // IPv4-mapped form written with a dotted quad (`::ffff:127.0.0.1`), as a
+  // caller may hand it over before the URL parser normalizes it.
+  const dottedMapped = /^::(?:ffff:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(address);
+  if (dottedMapped) {
+    const literal = dottedMapped[1] ?? '';
+    return isIpv4Literal(literal) && isPrivateOrInternalIpv4(literal);
+  }
+
+  // IPv4-mapped (`::ffff:7f00:1`) and IPv4-compatible forms are normalized by
+  // the URL parser into two hexadecimal groups; expand and re-check them.
+  const mapped = /^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(address);
+  if (mapped) {
+    const high = Number.parseInt(mapped[1] ?? '0', 16);
+    const low = Number.parseInt(mapped[2] ?? '0', 16);
+    const dotted = [high >> 8, high & 0xff, low >> 8, low & 0xff].join('.');
+    return isPrivateOrInternalIpv4(dotted);
+  }
+
+  // Any other `::`-prefixed literal is an unspecified, embedded-IPv4 or
+  // otherwise compressed form this predicate cannot classify: fail closed
+  // rather than forward an address we do not understand to a third party.
+  if (address.startsWith('::')) return true;
+
+  return false;
+}
+
+/**
+ * True when a hostname points inside the private network, at the local machine,
+ * or at a cloud instance-metadata service.
+ *
+ * Detected classes:
+ *  - loopback names (`localhost`, `*.localhost`) and `127.0.0.0/8`, `::1`;
+ *  - RFC 1918 private subnets (`10/8`, `172.16/12`, `192.168/16`);
+ *  - link-local and metadata ranges (`169.254.0.0/16`, `fe80::/10`);
+ *  - the unspecified and broadcast addresses (`0.0.0.0`, `255.255.255.255`);
+ *  - single-label hostnames without a dot, which are always internal names
+ *    (`intranet`, `wiki`, `nas`) and never a public DNS name.
+ *
+ * This is the SSRF boundary for metadata scraping: a host matching this
+ * predicate must never be handed to a third-party provider, because the
+ * provider would fetch it from inside its own trusted network.
+ */
+export function isPrivateOrInternalHost(hostname: string): boolean {
+  // Accept both bracketed (`[::1]`) and bare IPv6 literals.
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[/, '')
+    .replace(/\]$/, '')
+    .replace(/\.$/, '');
+
+  if (host.length === 0) return true;
+
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+
+  if (host.includes(':')) return isPrivateOrInternalIpv6(host);
+
+  if (isIpv4Literal(host)) return isPrivateOrInternalIpv4(host);
+
+  // A name with no dot cannot be a public FQDN, so treat it as internal.
+  if (!host.includes('.')) return true;
+
+  return false;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -268,6 +403,15 @@ export async function inspectUrl(rawUrl: string): Promise<ExtractedMetadata> {
   }
 
   const { url, domain } = validation;
+
+  // SEC-01: an intranet, loopback, link-local or metadata host must never be
+  // forwarded to a third-party scraping provider — the provider would fetch it
+  // from inside its own trusted network and hand the response back to us.
+  // Every field is derived locally instead, so the capture still succeeds.
+  if (isPrivateOrInternalHost(domain)) {
+    return buildUrlOnlyMetadata(url, domain);
+  }
+
   const fallback = buildUrlOnlyMetadata(url, domain);
 
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -318,6 +462,7 @@ export interface MetadataScraperApi {
   cleanUrl: typeof cleanUrl;
   extractDomain: typeof extractDomain;
   isHttpUrl: typeof isHttpUrl;
+  isPrivateOrInternalHost: typeof isPrivateOrInternalHost;
   getHighResFavicon: typeof getHighResFavicon;
   buildFallbackTitle: typeof buildFallbackTitle;
   inspectUrl: typeof inspectUrl;
@@ -330,6 +475,7 @@ export function useMetadataScraper(): MetadataScraperApi {
     cleanUrl,
     extractDomain,
     isHttpUrl,
+    isPrivateOrInternalHost,
     getHighResFavicon,
     buildFallbackTitle,
     inspectUrl
