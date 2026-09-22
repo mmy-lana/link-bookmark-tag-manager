@@ -38,7 +38,8 @@ create table if not exists public.collections (
     updated_at timestamptz not null default now()
 );
 
--- A folder cannot be its own parent, directly or transitively.
+-- A folder cannot be its own parent, directly or transitively, and its parent
+-- must belong to the same tenant.
 create or replace function public.check_collection_cycle()
 returns trigger as $$
 declare
@@ -50,6 +51,30 @@ begin
 
     if new.parent_id = new.id then
         raise exception 'A collection cannot be its own parent';
+    end if;
+
+    -- SEC-02: reject cross-tenant hierarchy references (IDOR).
+    --
+    -- The insert/update is guarded by the RLS policy on the row being written,
+    -- but that policy cannot see the *referenced* row: a caller who guesses a
+    -- valid uuid could nest a folder under another user's collection and leak
+    -- the parent's existence, name and placement through their own tree.
+    -- Ownership is therefore asserted on the parent itself. `is distinct from`
+    -- is used instead of `=` so a missing parent row also fails closed rather
+    -- than sliding through a NULL comparison.
+    --
+    -- This function runs as the invoking role, so the lookup below is itself
+    -- filtered by the owner policy: a parent the caller may not read is
+    -- invisible, yields NULL and is rejected — the same outcome and the same
+    -- message as a foreign parent, so the check is not an existence oracle for
+    -- guessed identifiers. Nesting inside the caller's own tree stays visible
+    -- and therefore keeps working.
+    if (
+        select c.user_id
+        from public.collections c
+        where c.id = new.parent_id
+    ) is distinct from new.user_id then
+        raise exception 'Parent collection must belong to the same user';
     end if;
 
     current_parent := new.parent_id;
