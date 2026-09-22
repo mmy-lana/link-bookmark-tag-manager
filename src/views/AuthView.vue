@@ -115,7 +115,7 @@ async function handleSubmit(): Promise<void> {
 
   try {
     if (mode.value === 'sign-in') {
-      const { error } = await supabase.auth.signInWithPassword(credentials);
+      const { data, error } = await supabase.auth.signInWithPassword(credentials);
       if (error) {
         formError.value = error.message;
         return;
@@ -124,6 +124,16 @@ async function handleSubmit(): Promise<void> {
       toastSuccess('Signed in', 'Synchronizing your library…');
       // A previous sign-out disposed the engine; bring it back before syncing.
       await syncStore.initialize();
+
+      // DATA-03: everything captured in guest mode still carries the
+      // `offline-anonymous-user` owner id, which the RLS owner check would
+      // reject on every delivery. The replica is re-owned before the first
+      // flush, never after.
+      const authenticatedUserId = data.session?.user.id ?? data.user?.id;
+      if (typeof authenticatedUserId === 'string' && authenticatedUserId.length > 0) {
+        await syncStore.reassignAnonymousRecords(authenticatedUserId);
+      }
+
       await syncStore.syncNow();
       await bookmarkStore.loadAll();
       await router.push({ name: 'dashboard' });
@@ -140,6 +150,11 @@ async function handleSubmit(): Promise<void> {
     if (data.session) {
       toastSuccess('Account created');
       await syncStore.initialize();
+
+      // DATA-03: the account is brand new, but the device may already hold
+      // bookmarks captured as a guest; they belong to this user now.
+      await syncStore.reassignAnonymousRecords(data.session.user.id);
+
       await syncStore.syncNow();
       await bookmarkStore.loadAll();
       await router.push({ name: 'dashboard' });

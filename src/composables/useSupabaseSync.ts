@@ -706,6 +706,100 @@ export async function resolveActiveUserId(): Promise<string> {
   }
 }
 
+/**
+ * Re-owns every record captured in guest mode by the account that just signed
+ * in (DATA-03).
+ *
+ * Guest-mode writes are stamped `offline-anonymous-user`, which is not a valid
+ * `auth.users` id. Once a session exists, every queued mutation whose payload
+ * still carries that id is rejected forever by the RLS owner check
+ * (`with check (auth.uid() = user_id)`), so the outbox would never drain and the
+ * offline captures would be stranded on the device.
+ *
+ * The rewrite covers both the local replica and the payloads already staged in
+ * the outbox, inside one Dexie transaction across all five stores: either every
+ * reference is re-owned, or none is. A partial migration would be worse than
+ * none, because it would leave rows the user can see but the server will never
+ * accept.
+ *
+ * @param authenticatedUserId `auth.users.id` of the freshly established session.
+ * @returns How many local rows and outbox payloads were re-owned.
+ */
+export async function reassignAnonymousUserId(authenticatedUserId: string): Promise<number> {
+  const target = authenticatedUserId.trim();
+
+  // A missing target, or the guest sentinel itself, means there is nothing to
+  // transfer — and rewriting towards the sentinel would be a no-op anyway.
+  if (target.length === 0 || target === OFFLINE_ANONYMOUS_USER_ID) return 0;
+
+  return db.transaction(
+    'rw',
+    [db.bookmarks, db.tags, db.collections, db.bookmark_tags, db.sync_queue],
+    async () => {
+      let migrated = 0;
+
+      const guestBookmarks = await db.bookmarks
+        .where('user_id')
+        .equals(OFFLINE_ANONYMOUS_USER_ID)
+        .toArray();
+      if (guestBookmarks.length > 0) {
+        await db.bookmarks.bulkUpdate(
+          guestBookmarks.map((row) => ({ key: row.id, changes: { user_id: target } }))
+        );
+        migrated += guestBookmarks.length;
+      }
+
+      const guestTags = await db.tags.where('user_id').equals(OFFLINE_ANONYMOUS_USER_ID).toArray();
+      if (guestTags.length > 0) {
+        await db.tags.bulkUpdate(
+          guestTags.map((row) => ({ key: row.id, changes: { user_id: target } }))
+        );
+        migrated += guestTags.length;
+      }
+
+      const guestCollections = await db.collections
+        .where('user_id')
+        .equals(OFFLINE_ANONYMOUS_USER_ID)
+        .toArray();
+      if (guestCollections.length > 0) {
+        await db.collections.bulkUpdate(
+          guestCollections.map((row) => ({ key: row.id, changes: { user_id: target } }))
+        );
+        migrated += guestCollections.length;
+      }
+
+      const guestPivots = await db.bookmark_tags
+        .where('user_id')
+        .equals(OFFLINE_ANONYMOUS_USER_ID)
+        .toArray();
+      if (guestPivots.length > 0) {
+        await db.bookmark_tags.bulkUpdate(
+          guestPivots.map((row) => ({
+            key: [row.bookmark_id, row.tag_id] as [string, string],
+            changes: { user_id: target }
+          }))
+        );
+        migrated += guestPivots.length;
+      }
+
+      // Outbox payloads are opaque JSON documents, so the owner id inside them
+      // cannot be reached through an index; the rows are filtered and rewritten
+      // in place, inside this same transaction.
+      const guestMutations = await db.sync_queue
+        .filter((item) => item.payload?.user_id === OFFLINE_ANONYMOUS_USER_ID)
+        .toArray();
+
+      for (const item of guestMutations) {
+        await db.sync_queue.update(item.id, { payload: { ...item.payload, user_id: target } });
+      }
+
+      migrated += guestMutations.length;
+
+      return migrated;
+    }
+  );
+}
+
 /** Aggregates outbox counters for the sync status pill and settings panel. */
 export async function getSyncQueueStats(): Promise<SyncQueueStats> {
   const [pendingCount, failedCount, oldest, nextRetryAt] = await Promise.all([
@@ -763,6 +857,7 @@ export interface SupabaseSyncApi {
   retryFailedMutations: () => Promise<number>;
   clearSyncError: () => void;
   resolveActiveUserId: () => Promise<string>;
+  reassignAnonymousRecords: (authenticatedUserId: string) => Promise<number>;
 }
 
 /**
@@ -825,6 +920,7 @@ export function useSupabaseSync(): SupabaseSyncApi {
     clearSyncError: () => {
       syncError.value = null;
     },
-    resolveActiveUserId
+    resolveActiveUserId,
+    reassignAnonymousRecords: reassignAnonymousUserId
   };
 }

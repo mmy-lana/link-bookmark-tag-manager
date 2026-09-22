@@ -44,6 +44,7 @@ export interface SyncStoreState {
   refreshStats: () => Promise<void>;
   syncNow: () => Promise<void>;
   retryFailed: () => Promise<number>;
+  reassignAnonymousRecords: (authenticatedUserId: string) => Promise<number>;
   clearError: () => void;
 }
 
@@ -161,6 +162,23 @@ export const useSyncStore = defineStore('sync', (): SyncStoreState => {
     return revived;
   }
 
+  /**
+   * Transfers guest-mode ownership to the account that just signed in (DATA-03).
+   *
+   * Must run after `initialize()` and before the first `syncNow()`, or the
+   * queued mutations would be delivered with the `offline-anonymous-user` owner
+   * id and rejected by the RLS owner check on every attempt.
+   */
+  async function reassignAnonymousRecords(authenticatedUserId: string): Promise<number> {
+    const migrated = await engine.reassignAnonymousRecords(authenticatedUserId);
+
+    // The rewrite changes queue payloads only, not the entry count, but the
+    // counters are refreshed anyway so a rejected-then-reowned entry is visible.
+    if (migrated > 0) await refreshStats();
+
+    return migrated;
+  }
+
   function clearError(): void {
     engine.clearSyncError();
   }
@@ -182,6 +200,7 @@ export const useSyncStore = defineStore('sync', (): SyncStoreState => {
     refreshStats,
     syncNow,
     retryFailed,
+    reassignAnonymousRecords,
     clearError
   };
 });
