@@ -78,7 +78,36 @@ export function isBookmarkActionId(value: string): value is BookmarkActionId {
   );
 }
 
-/** Opens a bookmark in a new tab without leaking the opener reference. */
-export function openBookmarkInNewTab(url: string): void {
-  window.open(url, '_blank', 'noopener,noreferrer');
+/** Protocols a stored bookmark may be navigated with (SEC-03). */
+const SAFE_NAVIGATION_PROTOCOLS: readonly string[] = ['http:', 'https:'];
+
+/**
+ * Opens a bookmark in a new tab without leaking the opener reference.
+ *
+ * SEC-03: the URL is re-validated at the point of navigation instead of being
+ * trusted from storage. A row captured before validation existed, restored from
+ * an import, or synced from a compromised client can carry `javascript:`,
+ * `data:` or `vbscript:`, and `window.open()` would execute it in this origin's
+ * context. Only `http(s)` navigates; anything else aborts with a warning.
+ *
+ * @returns `true` when navigation started, `false` when it was blocked.
+ */
+export function openBookmarkInNewTab(url: string): boolean {
+  if (typeof window === 'undefined') return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    console.warn('[security] Blocked navigation to an unparseable bookmark URL:', url);
+    return false;
+  }
+
+  if (!SAFE_NAVIGATION_PROTOCOLS.includes(parsed.protocol)) {
+    console.warn(`[security] Blocked navigation to a "${parsed.protocol}" bookmark URL:`, url);
+    return false;
+  }
+
+  window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+  return true;
 }
