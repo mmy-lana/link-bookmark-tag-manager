@@ -47,6 +47,8 @@ const { useBookmarkStore } = await server.ssrLoadModule('/src/stores/useBookmark
 const { useTagStore, InvalidTagNameError } = await server.ssrLoadModule('/src/stores/useTagStore.ts');
 const { prepareRemotePayload } = await server.ssrLoadModule('/src/composables/useSupabaseSync.ts');
 
+const originalGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+
 const bookmarks = useBookmarkStore();
 const tags = useTagStore();
 
@@ -421,6 +423,35 @@ eq('reloaded stream matches the database', bookmarks.bookmarks.length, await db.
 const persisted = await db.bookmarks.get(firstId);
 check('persisted rows carry replication metadata', typeof persisted.sync_status === 'string');
 check('pending rows have no sync timestamp yet', persisted.last_synced_at === null);
+
+/* --------------------------- Identifier generation ----------------------- */
+
+const { createUuid } = await server.ssrLoadModule('/src/utils/id.ts');
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+check('identifiers are version 4 UUIDs', UUID_V4.test(createUuid()));
+check(
+  'identifiers are unique across calls',
+  new Set(Array.from({ length: 500 }, () => createUuid())).size === 500
+);
+
+// Plain HTTP deployments (self-hosted Supabase over a LAN address) have no
+// `crypto.randomUUID`; the helper must still produce valid identifiers.
+const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+Object.defineProperty(globalThis, 'crypto', {
+  value: { getRandomValues: (array) => originalGetRandomValues(array) },
+  configurable: true
+});
+check('identifiers fall back to random bytes without randomUUID', UUID_V4.test(createUuid()));
+
+Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+const lastResort = createUuid();
+check('identifiers degrade gracefully without WebCrypto', lastResort.startsWith('id-'));
+check('fallback identifiers are unique', lastResort !== createUuid());
+
+if (cryptoDescriptor) {
+  Object.defineProperty(globalThis, 'crypto', cryptoDescriptor);
+}
 
 /* --------------------------------- Report -------------------------------- */
 

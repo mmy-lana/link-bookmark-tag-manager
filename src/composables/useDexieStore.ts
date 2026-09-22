@@ -12,8 +12,7 @@ import type {
   LocalBookmarkTagPivot,
   LocalCollection,
   LocalTag,
-  SyncMutationRecord,
-  SyncStatus
+  SyncMutationRecord
 } from '@/types/bookmark';
 
 /** Database name; bump with the schema version when the shape changes. */
@@ -110,15 +109,4 @@ export async function estimateLocalStorage(): Promise<StorageEstimate> {
   } catch {
     return empty;
   }
-}
-
-/**
- * Counts rows by replication state, optionally scoped to one table. Powers the
- * outbox badge without loading whole tables into memory.
- */
-export async function countBySyncStatus(
-  status: SyncStatus,
-  table: 'bookmarks' | 'tags' | 'collections' | 'bookmark_tags'
-): Promise<number> {
-  return db[table].where('sync_status').equals(status).count();
 }

@@ -17,6 +17,7 @@
 import { ref, type Ref } from 'vue';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { db } from './useDexieStore';
+import { createUuid } from '@/utils/id';
 import type {
   Bookmark,
   BookmarkTagPivot,
@@ -626,7 +627,7 @@ export function useSupabaseSync(): SupabaseSyncApi {
     payload: Record<string, unknown>
   ): Promise<void> {
     const queueItem: SyncMutationRecord = {
-      id: crypto.randomUUID(),
+      id: createUuid(),
       table_name: table,
       record_id: recordId,
       action,

@@ -15,11 +15,11 @@
  *  - Escape and backdrop clicks close the modal when allowed;
  *  - body scrolling is locked through a reference-counted lock.
  */
-import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
+import { computed, nextTick, ref, useId, watch } from 'vue';
 import { X } from '@lucide/vue';
 import UiButton from './UiButton.vue';
 import type { ModalSize } from '@/types/ui';
-import { useResponsiveLayout } from '@/composables/useResponsiveLayout';
+import { useFocusTrap } from '@/composables/useFocusTrap';
 
 interface Props {
   /** Two-way open state. */
@@ -54,52 +54,15 @@ const emit = defineEmits<{
   opened: [];
 }>();
 
-const { lockBodyScroll, unlockBodyScroll } = useResponsiveLayout();
-
 const panelRef = ref<HTMLElement | null>(null);
 const titleId = `ui-modal-title-${useId()}`;
 const descriptionId = `ui-modal-description-${useId()}`;
-
-/**
- * Focus management, scroll locking and focus restoration are document
- * operations, so they are skipped entirely when no DOM exists (server render,
- * prerender, unit render harness).
- */
-const canUseDom = typeof document !== 'undefined';
-
-/** Element focused before opening, restored on close. */
-let previouslyFocused: HTMLElement | null = null;
-let isScrollLocked = false;
 
 const SIZE_CLASSES: Record<ModalSize, string> = {
   sm: 'md:max-w-sm',
   md: 'md:max-w-lg',
   lg: 'md:max-w-2xl'
 };
-
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'textarea:not([disabled])',
-  'input:not([disabled])',
-  'select:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])'
-].join(', ');
-
-/** Visible, focusable descendants of the panel, in DOM order. */
-function getFocusableElements(): HTMLElement[] {
-  const panel = panelRef.value;
-  if (!panel) return [];
-
-  return Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (element) => !element.hasAttribute('disabled') && element.getClientRects().length > 0
-  );
-}
-
-/** Focuses without letting the browser scroll the panel into a new position. */
-function focusWithoutScroll(element: HTMLElement | null): void {
-  element?.focus({ preventScroll: true });
-}
 
 function close(): void {
   emit('update:open', false);
@@ -112,79 +75,29 @@ function handleBackdropClick(): void {
   }
 }
 
-function handleKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && props.closeOnEscape) {    event.stopPropagation();
-    close();
-    return;
+/**
+ * Focus trapping, Escape handling, scroll locking and focus restoration are
+ * shared with the inspection drawer through `useFocusTrap`, so both overlays
+ * behave identically and the DOM logic exists in exactly one place.
+ */
+useFocusTrap({
+  isOpen: computed(() => props.open),
+  container: panelRef,
+  onEscape: () => {
+    if (props.closeOnEscape) close();
   }
+});
 
-  if (event.key !== 'Tab') return;
-
-  const focusable = getFocusableElements();
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-
-  if (!first || !last) {
-    // Nothing focusable inside: keep focus on the panel itself.
-    event.preventDefault();
-    focusWithoutScroll(panelRef.value);
-    return;
-  }
-
-  const active = document.activeElement;
-
-  if (event.shiftKey && (active === first || active === panelRef.value)) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && active === last) {
-    event.preventDefault();
-    first.focus();
-  }
-}
-
+// Reported once the panel is mounted and focus has been placed.
 watch(
   () => props.open,
   async (isOpen) => {
-    if (!canUseDom) return;
-
-    if (isOpen) {
-      previouslyFocused =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      if (!isScrollLocked) {
-        lockBodyScroll();
-        isScrollLocked = true;
-      }
-
-      await nextTick();
-
-      const focusable = getFocusableElements();
-      focusWithoutScroll(focusable[0] ?? panelRef.value);
-
-      emit('opened');
-      return;
-    }
-
-    if (isScrollLocked) {
-      unlockBodyScroll();
-      isScrollLocked = false;
-    }
-
-    // Restore focus so keyboard users keep their position in the stream.
-    if (previouslyFocused && document.contains(previouslyFocused)) {
-      previouslyFocused.focus();
-    }
-    previouslyFocused = null;
+    if (!isOpen) return;
+    await nextTick();
+    emit('opened');
   },
-  // Covers a modal that is mounted already open (deep link, restored state).
   { immediate: true }
 );
-
-onBeforeUnmount(() => {
-  if (isScrollLocked) {
-    unlockBodyScroll();
-    isScrollLocked = false;
-  }
-});
 </script>
 
 <template>
@@ -210,7 +123,6 @@ onBeforeUnmount(() => {
       <div
         v-if="props.open"
         class="fixed inset-0 z-50 flex items-end justify-center md:items-center md:p-4 pointer-events-none"
-        @keydown="handleKeydown"
       >
         <section
           ref="panelRef"

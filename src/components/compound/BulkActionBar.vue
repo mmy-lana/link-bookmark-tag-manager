@@ -29,7 +29,7 @@ interface Props {
   visibleCount: number;
   /** Collections offered by the "Move to" menu. */
   collections?: { id: string; name: string }[];
-  /** Disables destructive/every action, e.g. while a bulk write is running. */
+  /** Disables every action, e.g. while a bulk write is running. */
   busy?: boolean;
 }
 

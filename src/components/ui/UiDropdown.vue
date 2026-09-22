@@ -14,6 +14,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import type { DropdownAction } from '@/types/ui';
+import { createUuid } from '@/utils/id';
 
 interface Props {
   /** Menu entries rendered top to bottom. */
@@ -47,7 +48,7 @@ const triggerRef = ref<HTMLButtonElement | null>(null);
 const isOpen = ref<boolean>(false);
 const activeIndex = ref<number>(-1);
 
-const menuId = `ui-dropdown-${crypto.randomUUID()}`;
+const menuId = `ui-dropdown-${createUuid()}`;
 
 /** Indices of entries that can actually receive focus. */
 const enabledIndexes = computed<number[]>(() =>

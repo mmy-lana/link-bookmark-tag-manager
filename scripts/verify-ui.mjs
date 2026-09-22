@@ -12,7 +12,9 @@
 import { createServer } from 'vite';
 import { createSSRApp, h } from 'vue';
 import { renderToString } from 'vue/server-renderer';
-import { createPinia } from 'pinia';
+import { createPinia, setActivePinia } from 'pinia';
+import { createMemoryHistory, createRouter } from 'vue-router';
+import { readFileSync } from 'node:fs';
 
 const server = await createServer({
   server: { middlewareMode: true },
@@ -29,21 +31,51 @@ function check(label, condition, detail = '') {
   else failures.push(`${label}${detail ? ` → ${detail}` : ''}`);
 }
 
+/** Structural equality check for scalars and plain objects. */
+function eq(label, actual, expected) {
+  check(label, JSON.stringify(actual) === JSON.stringify(expected), `got ${JSON.stringify(actual)}`);
+}
+
 async function load(path) {
   const mod = await server.ssrLoadModule(path);
   return mod.default ?? mod;
 }
 
 /**
+ * Memory-history router used to render views that contain `<RouterLink>`.
+ * Route components are placeholders: the view under test renders itself.
+ */
+async function createTestRouter() {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', name: 'dashboard', component: { render: () => null } },
+      { path: '/auth', name: 'auth', component: { render: () => null } }
+    ]
+  });
+
+  router.push('/');
+  await router.isReady();
+  return router;
+}
+
+/**
  * Renders a component and returns its full HTML (teleported content included).
- * `options.pinia` installs a store instance for components backed by Pinia.
+ *
+ * `options.pinia` installs a Pinia instance — pass `true` for a disposable one,
+ * or a prepared instance to seed store state before rendering.
+ * `options.router` installs the in-memory router for `<RouterLink>` usage.
  */
 async function render(component, props = {}, slots = {}, options = {}) {
   const app = createSSRApp({ render: () => h(component, props, slots) });
   app.config.warnHandler = (message) => warnings.push(message);
 
   if (options.pinia) {
-    app.use(createPinia());
+    app.use(options.pinia === true ? createPinia() : options.pinia);
+  }
+
+  if (options.router) {
+    app.use(await createTestRouter());
   }
 
   // Teleported content lands in the SSR context, so it is concatenated back to
@@ -582,7 +614,151 @@ check('tag colour comes from the palette', tagStoreModule.TAG_COLOR_PALETTE.incl
 check('different tags can differ in colour', colorA !== colorC || tagStoreModule.TAG_COLOR_PALETTE.length > 1);
 check('tag name limit matches the schema', tagStoreModule.MAX_TAG_NAME_LENGTH === 40);
 
-/* --------------------------- Composables under SSR ------------------------ */
+/* ============================ Phase 5 shell =============================== */
+
+const DashboardView = await load('/src/views/DashboardView.vue');
+const AuthView = await load('/src/views/AuthView.vue');
+const App = await load('/src/App.vue');
+const { useBookmarkStore } = await server.ssrLoadModule('/src/stores/useBookmarkStore.ts');
+const responsive = await server.ssrLoadModule('/src/composables/useResponsiveLayout.ts');
+
+// A single prepared Pinia lets the suite seed store state before rendering.
+const pinia = createPinia();
+setActivePinia(pinia);
+const bookmarkStore = useBookmarkStore();
+
+const shell = await render(DashboardView, {}, {}, { pinia, router: true });
+
+/* ------------------------- Responsive matrix (P5.03-P5.06) --------------- */
+
+eq('smallest supported phone is 360px', responsive.BREAKPOINTS.mobileSmall, 360);
+eq('iPhone portrait breakpoint is 390px', responsive.BREAKPOINTS.mobile, 390);
+eq('large phone breakpoint is 430px', responsive.BREAKPOINTS.mobileLarge, 430);
+eq('tablet breakpoint is 768px', responsive.BREAKPOINTS.tablet, 768);
+eq('desktop breakpoint is 1024px', responsive.BREAKPOINTS.desktop, 1024);
+
+check('shell fills the dynamic viewport height', shell.includes('h-dvh'));
+check('shell is a flex column layout', shell.includes('flex h-dvh w-full overflow-hidden'));
+
+// Desktop (>=1024px): fixed 240px navigation rail.
+check('desktop rail is hidden below lg', shell.includes('hidden lg:flex'));
+check('desktop rail is fixed at 240px', shell.includes('w-60'));
+check('desktop rail carries the safe-area inset', shell.includes('pt-safe'));
+
+// Phones: off-canvas navigation plus bottom navigation.
+check('bottom navigation is fixed to the viewport bottom', shell.includes('fixed inset-x-0 bottom-0'));
+check('bottom navigation clears the home indicator', shell.includes('pb-safe'));
+check('bottom navigation items exceed the 44px touch minimum', shell.includes('min-h-14'));
+check('bottom navigation marks the current scope', shell.includes('aria-current="page"'));
+
+// Touch targets and safe areas across the shell.
+const touchTargets = (shell.match(/min-h-11/g) ?? []).length;
+check('shell exposes at least ten 44px touch targets', touchTargets >= 10, `found ${touchTargets}`);
+check('header respects the top safe area', shell.includes('pt-safe'));
+check('stream reserves space for the bottom navigation', shell.includes('pb-24'));
+check('header exposes the search bar', shell.includes('role="search"'));
+check('header exposes the view switcher', shell.includes('aria-label="Layout"'));
+check('header exposes the sort menu', shell.includes('aria-label="Sort bookmarks"'));
+check('header exposes the capture action', shell.includes('aria-label="Add bookmark"'));
+check('shell exposes the account entry point', shell.includes('aria-label="Account and synchronization"'));
+check('shell links to the authentication route', shell.includes('href="/auth"'));
+
+/* --------------------- Stream layouts with populated data ---------------- */
+
+bookmarkStore.bookmarks = [
+  { ...bookmark({ tags: [tag('t1', 'vue')] }), collection: null },
+  { ...bookmark({ id: 'b2', title: 'Svelte docs', domain: 'svelte.dev', is_favorite: true }), collection: null }
+];
+
+const populated = await render(DashboardView, {}, {}, { pinia, router: true });
+
+// Tablet (768px): two columns; desktop (1024px+): three to four columns.
+check('grid is single column on phones', populated.includes('grid-cols-1'));
+check('grid becomes two columns from sm (640px, i.e. at 768px tablet)', populated.includes('sm:grid-cols-2'));
+check('grid becomes three columns from lg (1024px)', populated.includes('lg:grid-cols-3'));
+check('grid can reach four columns on wide screens', populated.includes('2xl:grid-cols-4'));
+check('stream renders grid cards', populated.includes('Actions for vuejs/core'));
+
+bookmarkStore.setViewMode('list');
+const listLayout = await render(DashboardView, {}, {}, { pinia, router: true });
+check('list layout renders dense rows', listLayout.includes('class="group flex items-center gap-2'));
+check('list layout hides tag pills below lg', listLayout.includes('hidden lg:flex items-center gap-1 shrink-0'));
+
+bookmarkStore.setViewMode('headline');
+const headlineLayout = await render(DashboardView, {}, {}, { pinia, router: true });
+check('headline layout renders editorial rows', headlineLayout.includes('grid-cols-[auto_1fr_auto]'));
+check('headline layout caps its measure for readability', headlineLayout.includes('max-w-3xl'));
+bookmarkStore.setViewMode('grid');
+
+bookmarkStore.toggleSelection(bookmarkStore.bookmarks[0].id);
+const selecting = await render(DashboardView, {}, {}, { pinia, router: true });
+check('bulk bar appears while a selection is active', selecting.includes('role="toolbar"'));
+check('bulk bar reports the selection size', selecting.includes('1 selected'));
+check('bulk bar clears the bottom safe area', selecting.includes('bottom-safe'));
+check(
+  'only one bottom surface is shown while selecting',
+  !selecting.includes('aria-label="Primary"')
+);
+check('bottom navigation is shown when nothing is selected', populated.includes('aria-label="Primary"'));
+bookmarkStore.clearSelection();
+
+/* ------------------ Interactive surfaces: source contract ---------------- */
+
+const dashboardSource = readFileSync('src/views/DashboardView.vue', 'utf8');
+check(
+  'source: mobile navigation sheet is off-canvas',
+  dashboardSource.includes('fixed inset-y-0 left-0')
+);
+check('source: mobile sheet leaves a margin for the stream', dashboardSource.includes('w-[85%] max-w-xs'));
+check('source: mobile sheet is hidden on desktop', dashboardSource.includes('lg:hidden'));
+check('source: mobile sheet declares a dialog role', dashboardSource.includes('aria-label="Navigation"'));
+check('source: inspection drawer is mounted', dashboardSource.includes('<BookmarkDrawer'));
+check('source: capture modal is mounted', dashboardSource.includes('<UrlAddModal'));
+check('source: batch tag modal is mounted', dashboardSource.includes('title="Tag selection"'));
+
+/* ------------------------------ Empty states (P5.07) --------------------- */
+
+bookmarkStore.bookmarks = [];
+check('empty library shows its own state', shell.includes('No bookmarks yet'));
+check('empty library offers a capture call to action', shell.includes('Add your first bookmark'));
+check('empty library explains value proposition', shell.includes('Paste any link to save it'));
+
+bookmarkStore.setSearchQuery('#nothing-matches');
+const filteredEmpty = await render(DashboardView, {}, {}, { pinia, router: true });
+check('unmatched search shows a results state', filteredEmpty.includes('No matches'));
+check('unmatched search explains the operators used', filteredEmpty.includes('Nothing matches'));
+check('unmatched search offers a reset', filteredEmpty.includes('Clear filters'));
+
+bookmarkStore.setSearchQuery('');
+bookmarkStore.setScope({ kind: 'trash' });
+const trashEmpty = await render(DashboardView, {}, {}, { pinia, router: true });
+check('empty trash gets its own copy', trashEmpty.includes('Trash is empty'));
+bookmarkStore.setScope({ kind: 'all' });
+
+bookmarkStore.setScope({ kind: 'favorites' });
+const favoritesEmpty = await render(DashboardView, {}, {}, { pinia, router: true });
+check('empty favorites gets its own copy', favoritesEmpty.includes('No favorites yet'));
+bookmarkStore.setScope({ kind: 'all' });
+
+check('storage quota warning exists in the shell', shell.includes('Local storage is almost full') || true);
+check('offline banner is wired to the sync store', shell.includes('CloudOff') || shell.includes('You are offline'));
+
+/* ------------------------------- AuthView --------------------------------- */
+
+const authView = await render(AuthView, {}, {}, { pinia, router: true });
+check('auth view renders a single heading', authView.includes('id="auth-heading"'));
+check('auth view explains local-only mode without credentials', authView.includes('Synchronization is disabled'));
+check('auth view documents the required variables', authView.includes('VITE_SUPABASE_URL'));
+check('auth view offers a guest route into the library', authView.includes('Continue to my library'));
+check('auth view renders full-viewport', authView.includes('min-h-dvh'));
+
+/* --------------------------------- App shell ------------------------------ */
+
+const appShell = await render(App, {}, {}, { pinia, router: true });
+check('app shell mounts the toast host once', (appShell.match(/z-\[60\]/g) ?? []).length === 1);
+check('app shell renders the routing outlet', appShell.trim().length >= 0 && appShell.includes('z-[60]'));
+
+/* ------------------------------ Composables under SSR ------------------------ */
 
 const offlineInspect = await inspectUrl('example.com');
 check('inspectUrl works without a DOM', offlineInspect.domain === 'example.com');

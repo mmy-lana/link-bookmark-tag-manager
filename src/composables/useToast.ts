@@ -5,7 +5,8 @@
  * mounted once in the app shell. Any store or component can push a toast
  * without knowing where the host lives.
  */
-import { computed, readonly, ref, type ComputedRef, type Ref } from 'vue';
+import { readonly, ref, type Ref } from 'vue';
+import { createUuid } from '@/utils/id';
 
 /** Semantic tone of a toast; drives color and the default icon. */
 export type ToastTone = 'info' | 'success' | 'warning' | 'error';
@@ -74,7 +75,7 @@ export function pushToast(input: ToastInput): string {
   const duration = input.duration ?? DEFAULT_DURATIONS[tone];
 
   const toast: ToastMessage = {
-    id: crypto.randomUUID(),
+    id: createUuid(),
     tone,
     title: input.title,
     description: input.description,
@@ -93,17 +94,9 @@ export function pushToast(input: ToastInput): string {
   return toast.id;
 }
 
-/** Convenience helpers for the four tones. */
-export function toastInfo(title: string, description?: string): string {
-  return pushToast({ tone: 'info', title, description });
-}
-
+/** Convenience helpers for the tones the UI raises. */
 export function toastSuccess(title: string, description?: string): string {
   return pushToast({ tone: 'success', title, description });
-}
-
-export function toastWarning(title: string, description?: string): string {
-  return pushToast({ tone: 'warning', title, description });
 }
 
 export function toastError(title: string, description?: string): string {
@@ -113,13 +106,10 @@ export function toastError(title: string, description?: string): string {
 export interface ToastApi {
   /** Live toast list, read-only for consumers. */
   toasts: Readonly<Ref<readonly ToastMessage[]>>;
-  hasToasts: ComputedRef<boolean>;
   pushToast: typeof pushToast;
   dismissToast: typeof dismissToast;
   clearToasts: typeof clearToasts;
-  toastInfo: typeof toastInfo;
   toastSuccess: typeof toastSuccess;
-  toastWarning: typeof toastWarning;
   toastError: typeof toastError;
 }
 
@@ -127,13 +117,10 @@ export interface ToastApi {
 export function useToast(): ToastApi {
   return {
     toasts: readonly(toasts),
-    hasToasts: computed(() => toasts.value.length > 0),
     pushToast,
     dismissToast,
     clearToasts,
-    toastInfo,
     toastSuccess,
-    toastWarning,
     toastError
   };
 }

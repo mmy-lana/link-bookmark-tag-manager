@@ -216,23 +216,6 @@ export function isSearchActive(parsedQuery: ParsedSearchQuery): boolean {
 }
 
 /**
- * Convenience wrapper bundling parsing, filtering and sorting for callers that
- * do not need the intermediate query object.
- */
-export function queryBookmarks(
-  bookmarks: BookmarkWithDetails[],
-  rawQuery: string,
-  sort: SortOption,
-  collectionId: string | null = null
-): BookmarkWithDetails[] {
-  const parsed = parseSearchQuery(rawQuery);
-  if (collectionId) {
-    parsed.collectionId = collectionId;
-  }
-  return sortBookmarks(filterBookmarks(bookmarks, parsed), sort);
-}
-
-/**
  * Composable entry point; the parser itself is stateless so the returned object
  * is safe to destructure in any component.
  */
@@ -242,14 +225,12 @@ export function useSearchEngine(): {
   sortBookmarks: typeof sortBookmarks;
   summarizeSearchQuery: typeof summarizeSearchQuery;
   isSearchActive: typeof isSearchActive;
-  queryBookmarks: typeof queryBookmarks;
 } {
   return {
     parseSearchQuery,
     filterBookmarks,
     sortBookmarks,
     summarizeSearchQuery,
-    isSearchActive,
-    queryBookmarks
+    isSearchActive
   };
 }

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="Linkbook">
+  <rect width="32" height="32" rx="7" fill="#2563eb" />
+  <path
+    d="M11 8h10a1.5 1.5 0 0 1 1.5 1.5v14.2a.8.8 0 0 1-1.24.66L16 21.2l-5.26 3.16a.8.8 0 0 1-1.24-.66V9.5A1.5 1.5 0 0 1 11 8Z"
+    fill="#ffffff"
+  />
+</svg>

@@ -20,6 +20,7 @@ import { useSupabaseSync } from '@/composables/useSupabaseSync';
 import { useTagStore } from '@/stores/useTagStore';
 import { toastError, toastSuccess } from '@/composables/useToast';
 import { filterBookmarks, isSearchActive, parseSearchQuery, sortBookmarks } from '@/composables/useSearchEngine';
+import { createUuid } from '@/utils/id';
 import type {
   BookmarkMetadataPatch,
   BookmarkWithDetails,
@@ -114,14 +115,12 @@ export interface BookmarkStoreState {
   counts: ComputedRef<BookmarkCounts>;
   filteredBookmarks: ComputedRef<BookmarkWithDetails[]>;
   inspectingBookmark: ComputedRef<BookmarkWithDetails | null>;
-  selectedBookmarks: ComputedRef<BookmarkWithDetails[]>;
   visibleIds: ComputedRef<string[]>;
   hasActiveSearch: ComputedRef<boolean>;
   isSelectionActive: ComputedRef<boolean>;
   allVisibleSelected: ComputedRef<boolean>;
   loadAll: () => Promise<void>;
   loadBookmarks: () => Promise<void>;
-  loadCollections: () => Promise<void>;
   findById: (id: string) => BookmarkWithDetails | undefined;
   findByUrl: (url: string) => BookmarkWithDetails | undefined;
   setScope: (scope: CollectionScope) => void;
@@ -223,16 +222,6 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     }
   }
 
-  /** Reads every collection from IndexedDB. */
-  async function loadCollections(): Promise<void> {
-    try {
-      collections.value = await db.collections.toArray();
-    } catch (error: unknown) {
-      loadError.value =
-        error instanceof Error ? error.message : 'Unable to read local collections.';
-    }
-  }
-
   /** Full bootstrap: bookmarks, collections and tag usage counters. */
   async function loadAll(): Promise<void> {
     await Promise.all([loadBookmarks(), tagStore.loadTags()]);
@@ -323,10 +312,6 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     if (!inspectingBookmarkId.value) return null;
     return findById(inspectingBookmarkId.value) ?? null;
   });
-
-  const selectedBookmarks = computed<BookmarkWithDetails[]>(() =>
-    bookmarks.value.filter((bookmark) => selectedIds.value.has(bookmark.id))
-  );
 
   /** Ids currently rendered in the stream; the scope for select-all/invert. */
   const visibleIds = computed<string[]>(() =>
@@ -443,7 +428,7 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     try {
       const userId = await sync.resolveActiveUserId();
       const now = new Date().toISOString();
-      const id = crypto.randomUUID();
+      const id = createUuid();
 
       const localBookmark: LocalBookmark = {
         id,
@@ -767,7 +752,7 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
       const now = new Date().toISOString();
 
       const collection: LocalCollection = {
-        id: crypto.randomUUID(),
+        id: createUuid(),
         user_id: userId,
         name: trimmed,
         icon: 'folder',
@@ -870,14 +855,12 @@ export const useBookmarkStore = defineStore('bookmarks', (): BookmarkStoreState 
     counts,
     filteredBookmarks,
     inspectingBookmark,
-    selectedBookmarks,
     visibleIds,
     hasActiveSearch,
     isSelectionActive,
     allVisibleSelected,
     loadAll,
     loadBookmarks,
-    loadCollections,
     findById,
     findByUrl,
     setScope,

@@ -38,9 +38,7 @@ export interface SyncStoreState {
   isInitialized: Ref<boolean>;
   isConfigured: ComputedRef<boolean>;
   status: ComputedRef<SyncEngineStatus>;
-  hasPendingMutations: ComputedRef<boolean>;
   hasFailedMutations: ComputedRef<boolean>;
-  outboxBadgeCount: ComputedRef<number>;
   initialize: () => Promise<void>;
   dispose: () => void;
   refreshStats: () => Promise<void>;
@@ -66,11 +64,7 @@ export const useSyncStore = defineStore('sync', (): SyncStoreState => {
   let statsSubscription: Subscription | null = null;
 
   const isConfigured = computed<boolean>(() => isSupabaseConfigured);
-  const hasPendingMutations = computed<boolean>(() => pendingCount.value > 0);
   const hasFailedMutations = computed<boolean>(() => failedCount.value > 0);
-
-  /** Number shown on the outbox badge (parked mutations included). */
-  const outboxBadgeCount = computed<number>(() => pendingCount.value + failedCount.value);
 
   const status = computed<SyncEngineStatus>(() => {
     if (!isConfigured.value) return 'unconfigured';
@@ -182,9 +176,7 @@ export const useSyncStore = defineStore('sync', (): SyncStoreState => {
     isInitialized,
     isConfigured,
     status,
-    hasPendingMutations,
     hasFailedMutations,
-    outboxBadgeCount,
     initialize,
     dispose,
     refreshStats,

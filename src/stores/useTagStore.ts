@@ -10,6 +10,7 @@ import { computed, ref, type ComputedRef, type Ref } from 'vue';
 import { defineStore } from 'pinia';
 import { db } from '@/composables/useDexieStore';
 import { useSupabaseSync } from '@/composables/useSupabaseSync';
+import { createUuid } from '@/utils/id';
 import type { LocalTag, SyncStatus } from '@/types/bookmark';
 
 /**
@@ -66,7 +67,6 @@ export interface TagStoreState {
   refreshUsage: () => Promise<void>;
   findByName: (name: string) => LocalTag | undefined;
   createTag: (name: string, color?: string) => Promise<LocalTag>;
-  resolveTagIds: (names: string[]) => Promise<string[]>;
   renameTag: (id: string, name: string) => Promise<void>;
   setTagColor: (id: string, color: string) => Promise<void>;
   deleteTag: (id: string) => Promise<void>;
@@ -174,7 +174,7 @@ export const useTagStore = defineStore('tags', (): TagStoreState => {
       const now = new Date().toISOString();
 
       const tag: LocalTag = {
-        id: crypto.randomUUID(),
+        id: createUuid(),
         user_id: userId,
         name: normalized,
         color: color ?? pickTagColor(normalized),
@@ -192,20 +192,6 @@ export const useTagStore = defineStore('tags', (): TagStoreState => {
     } finally {
       isMutating.value = false;
     }
-  }
-
-  /** Maps tag names to ids, creating any that do not exist yet. */
-  async function resolveTagIds(names: string[]): Promise<string[]> {
-    const ids: string[] = [];
-
-    for (const name of names) {
-      const tag = await createTag(name);
-      if (!ids.includes(tag.id)) {
-        ids.push(tag.id);
-      }
-    }
-
-    return ids;
   }
 
   /** Writes a tag change locally and queues the remote update. */
@@ -297,7 +283,6 @@ export const useTagStore = defineStore('tags', (): TagStoreState => {
     refreshUsage,
     findByName,
     createTag,
-    resolveTagIds,
     renameTag,
     setTagColor,
     deleteTag
