@@ -55,7 +55,7 @@ Explore the production deployment:
 ### 1. Clone and Install
 
 ```bash
-git clone https://github.com/your-username/link-bookmark-tag-manager.git
+git clone https://github.com/mmy-lana/link-bookmark-tag-manager.git
 cd link-bookmark-tag-manager
 pnpm install
 ```
