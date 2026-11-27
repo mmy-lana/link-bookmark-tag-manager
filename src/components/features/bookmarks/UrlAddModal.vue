@@ -45,6 +45,8 @@ const { toastSuccess, toastError } = useToast();
 const INSPECT_DEBOUNCE_MS = 450;
 
 const urlInput = ref<string>('');
+/** Focused after a refused save so the inline error is announced. */
+const urlFieldRef = ref<InstanceType<typeof UiInput> | null>(null);
 const titleInput = ref<string>('');
 const descriptionInput = ref<string>('');
 const selectedTagIds = ref<string[]>([]);
@@ -56,6 +58,8 @@ const domain = ref<string>('');
 const isInspecting = ref<boolean>(false);
 const isSaving = ref<boolean>(false);
 const extractionFailed = ref<boolean>(false);
+/** Set when a save attempt was refused, so even an empty URL explains itself. */
+const submitAttempted = ref<boolean>(false);
 /** Set when the pasted link already exists in the library. */
 const duplicateId = ref<string | null>(null);
 
@@ -69,9 +73,13 @@ const extractedForUrl = ref<string | null>(null);
 let inspectTimer: ReturnType<typeof setTimeout> | null = null;
 
 const validation = computed(() => validateUrl(urlInput.value));
-const urlError = computed<string | undefined>(() =>
-  urlInput.value.trim().length === 0 || validation.value.ok ? undefined : validation.value.reason
-);
+const urlError = computed<string | undefined>(() => {
+  if (validation.value.ok) return undefined;
+  // A refused save attempt must produce visible feedback even when the field
+  // is still empty; while typing, an empty field stays quiet.
+  if (submitAttempted.value) return validation.value.reason;
+  return urlInput.value.trim().length === 0 ? undefined : validation.value.reason;
+});
 
 const isOffline = computed<boolean>(() => typeof navigator !== 'undefined' && !navigator.onLine);
 
@@ -119,6 +127,7 @@ function resetDraft(): void {
   coverImageUrl.value = null;
   domain.value = '';
   extractionFailed.value = false;
+  submitAttempted.value = false;
   duplicateId.value = null;
   extractedMetadata.value = null;
   extractedForUrl.value = null;
@@ -218,7 +227,14 @@ function close(): void {
 
 /** Validates, extracts a last-resort fallback and persists the bookmark. */
 async function handleSubmit(): Promise<void> {
-  if (!validation.value.ok || isSaving.value) return;
+  submitAttempted.value = true;
+
+  if (!validation.value.ok || isSaving.value) {
+    // A refused save is never silent: the inline URL error names the reason
+    // and the field takes focus so assistive tech announces it.
+    if (!validation.value.ok) urlFieldRef.value?.focusInput();
+    return;
+  }
 
   isSaving.value = true;
 
@@ -271,6 +287,7 @@ function openDuplicate(): void {
   >
     <form class="space-y-4" @submit.prevent="handleSubmit">
       <UiInput
+        ref="urlFieldRef"
         v-model="urlInput"
         label="Link"
         type="url"

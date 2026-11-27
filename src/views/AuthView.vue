@@ -380,7 +380,7 @@ async function goToLibrary(): Promise<void> {
       </form>
     </section>
 
-    <p class="text-[11px] text-zinc-400 max-w-sm text-center">
+    <p class="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-sm text-center">
       Links are stored in IndexedDB first, so the app keeps working offline; the account only mirrors
       your library between devices.
     </p>

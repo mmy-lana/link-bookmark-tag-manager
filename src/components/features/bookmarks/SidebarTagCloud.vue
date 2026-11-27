@@ -125,10 +125,10 @@ async function cycleColor(id: string, currentColor: string): Promise<void> {
 <template>
   <section class="flex flex-col min-h-0" aria-labelledby="tag-cloud-heading">
     <div class="flex items-center justify-between px-4 pt-3 pb-1">
-      <h2 id="tag-cloud-heading" class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+      <h2 id="tag-cloud-heading" class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
         Tags
       </h2>
-      <span class="text-[11px] text-zinc-400 tabular-nums">{{ tagStore.tagCount }}</span>
+      <span class="text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">{{ tagStore.tagCount }}</span>
     </div>
 
     <div v-if="tagStore.tagCount >= SHOW_FILTER_AFTER" class="px-3 pb-1.5">
@@ -156,15 +156,15 @@ async function cycleColor(id: string, currentColor: string): Promise<void> {
     </p>
 
     <!-- Empty states -->
-    <p v-if="tagStore.isLoading" class="px-4 py-2 text-xs text-zinc-400 dark:text-zinc-500">
+    <p v-if="tagStore.isLoading" class="px-4 py-2 text-xs text-zinc-500 dark:text-zinc-400">
       Loading tags…
     </p>
-    <p v-else-if="tagStore.tagCount === 0" class="px-4 py-2 text-xs text-zinc-400 dark:text-zinc-500">
+    <p v-else-if="tagStore.tagCount === 0" class="px-4 py-2 text-xs text-zinc-500 dark:text-zinc-400">
       No tags yet. Add one while saving a bookmark.
     </p>
     <p
       v-else-if="visibleTags.length === 0"
-      class="px-4 py-2 text-xs text-zinc-400 dark:text-zinc-500"
+      class="px-4 py-2 text-xs text-zinc-500 dark:text-zinc-400"
     >
       No tag matches “{{ filter }}”.
     </p>

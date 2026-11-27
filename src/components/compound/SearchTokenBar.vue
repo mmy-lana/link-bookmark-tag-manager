@@ -203,6 +203,7 @@ defineExpose({ focusSearch });
       :placeholder="committedTokens.length === 0 ? props.placeholder : ''"
       :disabled="props.disabled"
       :autofocus="props.autofocus"
+      aria-label="Search bookmarks"
       :aria-describedby="hintId"
       class="flex-1 min-w-28 min-h-11 md:min-h-6 bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none disabled:cursor-not-allowed"
       @keydown="handleKeydown"

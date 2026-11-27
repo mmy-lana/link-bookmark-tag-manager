@@ -517,7 +517,9 @@ const storageLabel = computed<string>(() => {
         bulk bar, and a padding swap in the same frame moved every row under the
         user's finger; the reserved space is therefore permanent below lg.
       -->
-      <main class="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 lg:px-6 pt-4 pb-24 lg:pb-6">
+      <!-- tabindex: the scrollable region must stay keyboard-scrollable even
+           when its content holds no focusable elements (axe scrollable-region-focusable). -->
+      <main class="flex-1 min-h-0 overflow-y-auto px-3 sm:px-4 lg:px-6 pt-4 pb-24 lg:pb-6" tabindex="0">
         <div class="flex items-center justify-between gap-3 mb-3">
           <div class="flex items-center gap-2 min-w-0">
             <h1 class="text-sm font-semibold truncate">{{ scopeTitle }}</h1>

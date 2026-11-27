@@ -286,7 +286,7 @@ function collectionCount(id: string): number {
 
     <!-- User collections -->
     <div class="flex items-center justify-between px-4 pt-3 pb-1">
-      <h2 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Collections</h2>
+      <h2 class="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">Collections</h2>
       <UiButton size="icon" variant="ghost" aria-label="New collection" @click="beginCreate">
         <FolderPlus class="w-4 h-4" aria-hidden="true" />
       </UiButton>
@@ -324,7 +324,7 @@ function collectionCount(id: string): number {
       <!-- Empty state -->
       <p
         v-if="collectionTree.length === 0 && !isCreating"
-        class="px-3 py-2 text-xs text-zinc-400 dark:text-zinc-500"
+        class="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
       >
         No collections yet — create one to group your bookmarks.
       </p>

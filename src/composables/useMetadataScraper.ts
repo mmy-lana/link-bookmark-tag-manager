@@ -239,18 +239,18 @@ export function validateUrl(rawUrl: string): UrlValidation {
   const candidate = cleanUrl(rawUrl);
 
   if (candidate.length === 0) {
-    return { ok: false, reason: 'Enter a link to save.' };
+    return { ok: false, reason: 'A link is required to save the bookmark.' };
   }
 
   let parsed: URL;
   try {
     parsed = new URL(candidate);
   } catch {
-    return { ok: false, reason: 'That does not look like a valid link.' };
+    return { ok: false, reason: 'Invalid link — enter a full URL, such as https://example.com.' };
   }
 
   if (!ALLOWED_PROTOCOLS.includes(parsed.protocol)) {
-    return { ok: false, reason: 'Only http and https links can be saved.' };
+    return { ok: false, reason: 'Invalid link — only http and https links can be saved.' };
   }
 
   const hostname = parsed.hostname.replace(/^www\./i, '').toLowerCase();
@@ -266,7 +266,7 @@ export function validateUrl(rawUrl: string): UrlValidation {
 
   if (!isLocalhost && !isIpv4) {
     if (!hostname.includes('.')) {
-      return { ok: false, reason: 'The link is missing a valid domain name.' };
+      return { ok: false, reason: 'Invalid link — the address is missing a domain name.' };
     }
 
     const tld = hostname.slice(hostname.lastIndexOf('.') + 1);

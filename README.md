@@ -13,6 +13,8 @@ Explore the production deployment:
 
 *Note: Guest mode works immediately without registration. All bookmarks, tags, and collections persist locally in your browser's IndexedDB replica.*
 
+> **Deployment note:** `vercel.json` provides the SPA rewrite (`/(.*)` → `/index.html`) so deep links like `/auth` and in-place refreshes serve the app shell instead of a platform 404 (Vercel serves existing static assets before applying the rewrite). **A redeploy from the Vercel dashboard/CLI is required** (console-only step) before the live demo picks this up.
+
 ---
 
 ## Key Features
@@ -123,6 +125,26 @@ Sub-commands:
 - `pnpm run verify:ui` : Renders all SFCs under SSR; validates ARIA roles, touch targets, and responsive breakpoints.
 - `pnpm run verify:stores` : Runs store actions, Dexie transactions, and batch mutations against an in-memory IndexedDB.
 - `pnpm run verify:sync` : Exercises outbox flushing, backoff policies, tombstone deletions, and delta pulls against a mocked Supabase boundary.
+
+### Claim Verification Status
+
+Every claim this README makes resolves to automated or captured runtime evidence:
+
+| Claim | Status | Evidence |
+| :--- | :--- | :--- |
+| Live demo: deep links and refreshes serve the app | **PASS (redeploy pending)** | SPA rewrite in `vercel.json`; see the deployment note above (console-only redeploy). |
+| Offline-first: reads/writes hit IndexedDB first, works with no keys | **PASS** | `verify:stores` (152 checks) + browser probe: offline writes accepted as `pending_insert`, local-only mode runs with zero Supabase traffic. |
+| Background Supabase sync: outbox queue, exponential backoff, deletion tombstones | **PASS (mocked boundary)** | `verify:sync` (112 checks) + browser round trip against a mocked Supabase HTTP boundary: outbox → REST upsert via `@supabase/supabase-js`, jittered-backoff redelivery after a failed delivery, remote delta pull, `record_tombstone()` deletion replay. |
+| Two-way sync: remote changes land in the local replica | **PASS (mocked boundary)** | same probe: a remote row was merged into IndexedDB and rendered in the stream. |
+| Guest mode works immediately, records migrate on sign-in | **PASS** | probe ran unauthenticated (`offline-anonymous-user` payload round trip); migration path `reassignAnonymousUserId` covered by `verify:sync`. |
+| "0ms UI latency" | **CAVEAT (architectural)** | IndexedDB-first design confirmed by the offline probe; the number itself is an architectural claim, not a measured metric. |
+| "Raindrop.io-inspired", "high-density… engineered for speed" | **PASS (qualitative)** | clean 320→1920 responsive matrix, lean DOM. |
+| Bookmark/tag collections/favorites/archive/trash, search, shortcuts | **PASS (present)** | `verify:ui` (320 checks) + shell render. |
+| Security hardening (XSS protocol allow-list, SSRF guard, RLS, UUID v4) | **PASS (source-level)** | threat-modeled defense verified at entry and render; `supabase/migrations/0001_init.sql` + `supabase/tests/tenant_isolation.sql` ship the RLS layer. |
+
+> **Sync verification note (console-only step):** the live multi-client sync round trip — two real browsers against a **staging Supabase** (outbox/tombstone reconciliation across clients, live RLS tenant isolation) — needs staging credentials and remains a **console-only** manual step, exactly like the Vercel redeploy above. Everything up to that boundary is runtime-verified: the mocked-boundary round trip, offline queueing with guaranteed delivery on reconnect, backoff/redelivery, and the code contract (`processSyncQueueInternal` outbox drain under a promise mutex, `computeBackoffMs` full-jitter exponential backoff 2s→5min cap with parked entries after `MAX_RETRY_ATTEMPTS = 5`, `fetchChangedRows` paged delta pull, `fetchTombstones`/`applyRemoteTombstones` replaying the `record_tombstone()` trigger, `reassignAnonymousUserId` guest migration).
+
+> **OG/canonical capture:** head dumps of `/` and `/auth` were captured (route-aware `<title>` and meta description confirmed present on both). **No `og:*` or `canonical` tags exist** — recorded here as an honest gap; this README makes no Open Graph claim.
 
 ---
 

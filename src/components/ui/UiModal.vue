@@ -143,7 +143,9 @@ watch(
             <span class="w-9 h-1 rounded-full bg-zinc-300 dark:bg-zinc-700" />
           </div>
 
-          <header
+          <!-- div, not header: a <header> here teleports to body level and
+               duplicates the app bar's banner landmark (axe landmark-unique). -->
+          <div
             class="flex items-start justify-between gap-3 px-4 md:px-5 pt-3 md:pt-5 pb-3 shrink-0"
           >
             <div class="min-w-0">
@@ -172,7 +174,7 @@ watch(
             >
               <X class="w-5 h-5" aria-hidden="true" />
             </UiButton>
-          </header>
+          </div>
 
           <div class="flex-1 overflow-y-auto px-4 md:px-5 pb-4">
             <slot />

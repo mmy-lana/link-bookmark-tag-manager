@@ -10,15 +10,17 @@
  * Add a block whenever a component is introduced; a failure exits non-zero.
  */
 import { createServer } from 'vite';
+import { createServer as createHttpServer } from 'node:http';
 import { createSSRApp, h } from 'vue';
 import { renderToString } from 'vue/server-renderer';
 import { createPinia, setActivePinia } from 'pinia';
 import { createMemoryHistory, createRouter } from 'vue-router';
 import { readFileSync } from 'node:fs';
+import { chromium } from 'playwright';
 
 const server = await createServer({
-  server: { middlewareMode: true },
-  appType: 'custom',
+  server: { middlewareMode: true, hmr: false },
+  appType: 'spa',
   logLevel: 'error'
 });
 
@@ -1089,6 +1091,88 @@ check(
   'a safe bookmark still renders its real target',
   safeHtml.includes('href="https://github.com/vuejs/core"')
 );
+
+/* ------------------------- axe-core accessibility -------------------------- */
+
+/**
+ * Independent cross-check of the rendered accessibility contract: the real
+ * application shell is mounted in headless Chromium and swept with the full
+ * axe-core default rule set at both responsive breakpoints, on the auth route,
+ * and with the add-bookmark dialog open. Zero violations is the bar; a
+ * violation is reported with its rule id and offending targets so it can be
+ * fixed at the component level.
+ *
+ * Requires a Playwright browser install; point PLAYWRIGHT_BROWSERS_PATH at it
+ * when it is not in Playwright's default cache.
+ */
+const axeSource = readFileSync(new URL('../node_modules/axe-core/axe.min.js', import.meta.url), 'utf8');
+
+const httpServer = createHttpServer((req, res) => {
+  server.middlewares(req, res, () => {
+    res.statusCode = 404;
+    res.end('not found');
+  });
+});
+await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+const base = `http://127.0.0.1:${httpServer.address().port}`;
+
+let browser;
+try {
+  browser = await chromium.launch();
+} catch (error) {
+  console.error('verify-ui: unable to launch Chromium for the axe-core sweep.');
+  console.error('  Set PLAYWRIGHT_BROWSERS_PATH to a Playwright browser install (e.g. PLAYWRIGHT_BROWSERS_PATH=/tmp/pw-browsers).');
+  console.error(String(error));
+  process.exit(1);
+}
+
+let rulesEvaluated = 0;
+for (const [label, path, viewport, action] of [
+  ['the dashboard shell at 1280x800', '/', { width: 1280, height: 800 }, null],
+  ['the dashboard shell at 375x812', '/', { width: 375, height: 812 }, null],
+  ['the auth route at 1280x800', '/auth', { width: 1280, height: 800 }, null],
+  ['the open add-bookmark dialog', '/', { width: 1280, height: 800 }, 'add-bookmark']
+]) {
+  const page = await browser.newPage({ viewport });
+  await page.goto(base + path, { waitUntil: 'load' });
+  // Wait for the SPA to mount before sweeping: axe on a pre-mount document
+  // would report missing landmarks and headings that are simply not rendered yet.
+  await page.waitForSelector('main h1, main', { timeout: 10000 });
+  // Let the Dexie-backed panels settle so their empty states are in the sweep.
+  await page.waitForFunction(() => !document.body.innerText.includes('Loading tags'), { timeout: 5000 }).catch(() => {});
+  await page.waitForTimeout(150);
+  if (action === 'add-bookmark') {
+    await page.getByRole('button', { name: /add bookmark/i }).first().click();
+    await page.waitForSelector('[role="dialog"], dialog', { timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(300);
+  }
+  await page.addScriptTag({ content: axeSource });
+  const result = await page.evaluate(async () => {
+    const run = await window.axe.run(document);
+    return {
+      violations: run.violations.map((violation) => ({
+        id: violation.id,
+        impact: violation.impact,
+        nodes: violation.nodes.length,
+        targets: violation.nodes.slice(0, 3).map((node) => node.target.join(' '))
+      })),
+      rules: run.passes.length + run.incomplete.length + run.inapplicable.length + run.violations.length
+    };
+  });
+  rulesEvaluated += result.rules;
+  check(
+    `axe-core reports zero violations on ${label}`,
+    result.violations.length === 0,
+    result.violations
+      .map((violation) => `${violation.id}(${violation.impact}) x${violation.nodes} [${violation.targets.join('; ')}]`)
+      .join(' | ')
+  );
+  await page.close();
+}
+check('axe-core evaluated its rule set across every surface', rulesEvaluated > 100, `rule results: ${rulesEvaluated}`);
+
+await browser.close();
+await new Promise((resolve) => httpServer.close(resolve));
 
 /* --------------------------------- Checkup -------------------------------- */
 
