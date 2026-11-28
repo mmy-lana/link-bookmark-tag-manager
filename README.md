@@ -48,7 +48,7 @@ Explore the production deployment:
 - **Styling:** Tailwind CSS v4 (`@tailwindcss/vite`, CSS variables, no legacy configs)
 - **Local Persistence:** Dexie.js v4 (IndexedDB with transactional ACID boundaries)
 - **Backend / BaaS:** Supabase JS v2 (PostgreSQL with triggers, RLS, and tombstones)
-- **Icons & Tooling:** Lucide Icons (`@lucide/vue`), TypeScript 7, `vue-tsc`
+- **Icons & Tooling:** Lucide Icons (`@lucide/vue`), TypeScript 6, `vue-tsc`
 
 ---
 
@@ -139,7 +139,7 @@ Every claim this README makes resolves to automated or captured runtime evidence
 | Guest mode works immediately, records migrate on sign-in | **PASS** | probe ran unauthenticated (`offline-anonymous-user` payload round trip); migration path `reassignAnonymousUserId` covered by `verify:sync`. |
 | "0ms UI latency" | **CAVEAT (architectural)** | IndexedDB-first design confirmed by the offline probe; the number itself is an architectural claim, not a measured metric. |
 | "Raindrop.io-inspired", "high-density… engineered for speed" | **PASS (qualitative)** | clean 320→1920 responsive matrix, lean DOM. |
-| Bookmark/tag collections/favorites/archive/trash, search, shortcuts | **PASS (present)** | `verify:ui` (320 checks) + shell render. |
+| Bookmark/tag collections/favorites/archive/trash, search, shortcuts | **PASS (present)** | `verify:ui` (325 checks) + shell render. |
 | Security hardening (XSS protocol allow-list, SSRF guard, RLS, UUID v4) | **PASS (source-level)** | threat-modeled defense verified at entry and render; `supabase/migrations/0001_init.sql` + `supabase/tests/tenant_isolation.sql` ship the RLS layer. |
 
 > **Sync verification note (console-only step):** the live multi-client sync round trip — two real browsers against a **staging Supabase** (outbox/tombstone reconciliation across clients, live RLS tenant isolation) — needs staging credentials and remains a **console-only** manual step, exactly like the Vercel redeploy above. Everything up to that boundary is runtime-verified: the mocked-boundary round trip, offline queueing with guaranteed delivery on reconnect, backoff/redelivery, and the code contract (`processSyncQueueInternal` outbox drain under a promise mutex, `computeBackoffMs` full-jitter exponential backoff 2s→5min cap with parked entries after `MAX_RETRY_ATTEMPTS = 5`, `fetchChangedRows` paged delta pull, `fetchTombstones`/`applyRemoteTombstones` replaying the `record_tombstone()` trigger, `reassignAnonymousUserId` guest migration).
